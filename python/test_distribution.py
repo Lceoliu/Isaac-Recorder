@@ -48,12 +48,12 @@ def test_j514_matching_requires_two_valid_checkpoints():
     assert not reseeds_match(header(good,good),header(good,good[:-1]+'1'))
 
 
-@pytest.mark.parametrize('case', ['natural','continue','hard','mouse','coop','partial','replay','fxkey'])
+@pytest.mark.parametrize('case', ['natural','continue','greed','greedier','challenge','mouse','coop','partial','replay','fxkey'])
 def test_j514_rejects_unsupported_runs_before_launch(case):
     from types import SimpleNamespace
     from replay_run import j514_eligibility
     good = '00000001'*625
-    meta = dict(difficulty=int(case=='hard'), players=[{}]*(2 if case=='coop' else 1),
+    meta = dict(difficulty={'greed':2, 'greedier':3}.get(case,1), challenge=int(case=='challenge'), players=[{}]*(2 if case=='coop' else 1),
                 seeds=dict(is_custom_run=case!='natural',start_seed_string='ABCD EFGH'),
                 options=dict(MouseControl=case=='mouse'))
     run = SimpleNamespace(header=dict(build={'mode':'checkpoint-j514-v1'}, mt={'checkpoints':dict(player_init=good, game_started=good)},
@@ -62,4 +62,13 @@ def test_j514_rejects_unsupported_runs_before_launch(case):
                           frames=180, event_lines={}, degraded_frames=[], frame_gaps=[], input_missing_frames=[])
     with pytest.raises(ValueError):
         j514_eligibility(run)
+
+
+@pytest.mark.parametrize('recorded,live', [(1,0), (0,1), (1,None)])
+def test_j514_wrong_difficulty_never_starts_seed(recorded,live):
+    from types import SimpleNamespace
+    from replay_run import start_replay_run
+    game = SimpleNamespace(status=lambda: {'difficulty':live})
+    with pytest.raises(ValueError,match='未开始回放'):
+        start_replay_run(game, {'difficulty':recorded}, 100)
 

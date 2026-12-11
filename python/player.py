@@ -142,8 +142,13 @@ def replay_local(path):
     result = rep.compare(path, info['replay_file'])
     report = sess.dir/'comparison.json'
     rr.write_json(report, result)
+    difficulties = {0:'普通', 1:'困难'}
+    starts = result['start_meta']
     print(f"{'精确一致' if result['exact'] else '未通过精确校验'}：{result['compared']} 帧；"
+          f"难度 {difficulties.get(starts['record']['difficulty'],'未知')} → {difficulties.get(starts['replay']['difficulty'],'未知')}；"
           f"三层分歧帧数 {result['differing_frames']}；MT 分歧 {result['mt']['differing_frames']}。\n报告：{report}")
+    if result['mouse']['first_divergent_frame'] is not None:
+        print(f"鼠标观测首次不同：第 {result['mouse']['first_divergent_frame']} 帧（包括未开启鼠标射击时的光标位置）。")
     return 0 if result['exact'] else 2
 
 
@@ -189,7 +194,7 @@ def main(argv=None):
     print(f'{b.description}\n只录制离线单人游戏；使用独立空白存档，不导入原存档或其它 Mod。')
     print('游戏仍使用自己的 Steam 客户端；完全断网请先切换 Steam 离线模式。')
     if b is irr_build.J514:
-        print('需要引擎重放时，请选普通难度，在选角时输入种子，从头开单人局；自然局和续局仍可逐帧查看。')
+        print('需要引擎重放时，请选普通或困难难度，在选角时输入种子，从头开单人局；自然局和续局仍可逐帧查看。')
     if not a.prepare_only:
         print('关闭游戏会自动归档到：', DATA/'sessions')
         if input('回车开始，输入 q 取消：').strip().lower() == 'q': return 0

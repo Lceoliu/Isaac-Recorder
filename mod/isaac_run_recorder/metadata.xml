@@ -3,6 +3,6 @@
 	<directory>isaac_run_recorder</directory>
 	<id>isaac_run_recorder</id>
 	<description>Offline whole-run recorder for Repentance and Repentance+. Start with the companion launcher. J514 seeded solo replays restore recorded start checkpoints.</description>
-	<version>0.6.0-beta.2</version>
+	<version>0.6.0-beta.3</version>
 	<visibility>Private</visibility>
 </metadata>

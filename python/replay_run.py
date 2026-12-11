@@ -466,8 +466,8 @@ def j514_eligibility(run):
     meta=h['meta']
     if h.get('continued') or record_custom_run(run) is not True:
         raise ValueError('J514 引擎重放目前支持从头开始的种子局；自然局或续局请用离线查看。')
-    if len(meta.get('players', [])) != 1 or meta.get('difficulty') != 0 or meta.get('challenge') not in (None,0) or meta.get('greed_mode'):
-        raise ValueError('J514 引擎重放仅支持普通模式、离线单人。')
+    if len(meta.get('players', [])) != 1 or meta.get('difficulty') not in (0,1) or meta.get('challenge') not in (None,0) or meta.get('greed_mode'):
+        raise ValueError('J514 引擎重放仅支持普通或困难难度的离线单人种子局，不支持挑战和贪婪模式。')
     if (meta.get('options') or {}).get('MouseControl') or console_commands(run) or api_records(run):
         raise ValueError('J514 不支持鼠标射击、控制台或第三方脚本录像。')
     if (h.get('mode') != 'record' or h.get('obs') != 'full' or not run.end or run.partial_tail or not run.frames
@@ -527,7 +527,7 @@ def j514_replay_data(run,path,inject_pauses=True,align_engine_pauses=True):
                 data['pauses'].setdefault(pl['n'],[]).append(dict(engine=True,unpause_rs=pl['unpause_rs']))
     Path(path).with_suffix('.json').write_text(json.dumps(data,separators=(',',':'),allow_nan=False),encoding='utf-8')
     return dict(start='seed '+run.header['meta']['seeds']['start_seed_string'],pre=start_character(run),frames=run.last_n,
-                menu_pauses=plans if inject_pauses else [],tick_changes=changes,format='j514-input-json-v1')
+                difficulty=run.header['meta']['difficulty'],menu_pauses=plans if inject_pauses else [],tick_changes=changes,format='j514-input-json-v1')
 
 
 def build_replay_table(run: load_run.Run, path_out, inject_pauses=True, align_engine_pauses=True, inject_extras=False,
@@ -717,7 +717,7 @@ def replayability(run: load_run.Run, continue_save=None):
         issues.append('续局：需要 --continue-save 给出续局前的存档快照（gamestate1.dat）')
     if not (h.get('mt') or {}).get('available'):
         issues.append('录制没有全局 MT reseed（-NoDll 或 DLL 不可用）：回放只能近似，不期望 0 分歧')
-    if m.get('difficulty') not in (0, None):
+    if m.get('difficulty') not in (0, None) and irr_build.build_of_header(h) is not irr_build.J514:
         # phase11-human3：难度没有控制台命令可选；`restart`/`seed` 沿用当前局的难度，菜单开出的第一局用存档里记住的上次选择，
         # 所以 --init-save 给录制会话的存档快照时与录制相同（README §8.8）；回放后 compare 的 start_meta 核对
         issues.append(f'难度 {m.get("difficulty")}：不能用命令指定，回放沿用副本存档（--init-save）里上次选的难度；'
@@ -1130,6 +1130,10 @@ def start_replay_run(g, table, limit_frames, timeout=30):
         time.sleep(0.02)
     if s0 is None:
         raise TimeoutError('读不到 status.json')
+    # Vanilla restart/seed preserve the active difficulty. The menu run inherits
+    # it from the recording's initial save. Don't start playback on a wrong slot.
+    if 'difficulty' in table and s0.get('difficulty') != table['difficulty']:
+        raise ValueError(f'开局快照与录像难度不符：游戏为 {s0.get("difficulty")}，录像为 {table["difficulty"]}（0=普通，1=困难）。未开始回放。')
     target = start_target(s0.get('runs'), table.get('pre'))
     cmd = dict(cmd='start', start=table['start'], replay=True, frames=limit_frames)
     if table.get('pre'):
@@ -1176,6 +1180,8 @@ def run_replay(rec_path, name, out_root, attempts=6, timeout_s=None, use_dll=Tru
     build = resolve_build(run, build)
     if build is irr_build.J514 and (not use_dll or turbo or inject_extras):
         raise ValueError('J514 回放仅使用配套组件和正常速度。')
+    if build is irr_build.J514 and run.header['meta']['difficulty'] == 1 and not init_save:
+        raise ValueError('J514 困难种子局需要录制时的开局存档快照。')
     issues = replayability(run, continue_save)
     continued = bool(run.header.get('continued'))
     if continued:

@@ -17,7 +17,7 @@ if not os or not os.getenv or not io or not io.open then
     disabled("Open Start Recorder.cmd")
     return
 end
-local VERSION = "0.6.0-beta.2"  -- 0.5.3（phase20）：Repentance+ 写 ev con（控制台状态变化），回放在同一次迭代开/关真实控制台；J746 不变
+local VERSION = "0.6.0-beta.3"  -- 0.5.3（phase20）：Repentance+ 写 ev con（控制台状态变化），回放在同一次迭代开/关真实控制台；J746 不变
 -- 0.5.2（phase17）：header.build、Repentance+ 构建检测与在线局惰性；J746 录制/回放行为不变
 local SCHEMA = "isaac-run-v1"
 local game = Game()
@@ -263,6 +263,7 @@ local function write_status()
 	fh:write('{"v":"', VERSION, '","t":', tostring(Isaac.GetTime()), ',"proc":', ST.jstr(PROC),
 		',"mode":', ST.jstr(RP and "replay" or (H and "harness" or "record")),
 		',"in_game":', tostring(R ~= nil), ',"run":', ST.jstr(R and R.name), ',"n":', tostring(R and R.n or 0),
+		',"difficulty":', tostring(R and game.Difficulty or "null"),
 		',"gf":', tostring(game:GetFrameCount()), ',"paused":', tostring(game:IsPaused()),
 		',"runs":', tostring(S.runs), ',"ack":', tostring(H and H.ack or 0), ',"errors":', tostring(S.errors),
 		',"err":', ST.jstr(S.err), ',"dead":', tostring(R ~= nil and Isaac.GetPlayer(0):IsDead()),

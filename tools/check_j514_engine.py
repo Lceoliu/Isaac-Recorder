@@ -27,6 +27,8 @@ def main():
     parser.add_argument('--scratch', type=Path, required=True, help='new directory outside the checkout')
     parser.add_argument('--frames', type=int, default=180)
     parser.add_argument('--seed', type=int, default=20171029)
+    parser.add_argument('--difficulty', choices=('normal','hard'), default='normal')
+    parser.add_argument('--initial-save', type=Path, help='local trusted start snapshot from a solo game at this difficulty')
     parser.add_argument('--cross-room', action='store_true', help='walk through the north door; requires a seed with that door')
     args = parser.parse_args()
     if args.frames < 90 or not 1 <= args.seed < 2**32:
@@ -39,7 +41,10 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     os.environ['IRR_ALLOW_J514_LAUNCH'] = '1'
     paths, pids = [], []
-    snapshot = None
+    wanted = 1 if args.difficulty == 'hard' else 0
+    if wanted and not args.initial_save:
+        parser.error('hard requires --initial-save from a Hard run in the isolated game')
+    snapshot = args.initial_save
     for role in ('record', 'replay'):
         copy = player.prepare(args.game, root/role, args.companion)
         session = rr.Session(role, root/'sessions', copy_root=copy.root, build='j514',
@@ -48,14 +53,14 @@ def main():
                              forced_options=dict(rr.FORCED_OPTIONS, PauseOnFocusLost='0'),
                              extra_env={'IRR_J514_SEEDED_TRIAL':'1','IRR_OBS':'full', 'IRR_J514_RESTORE':'1' if role=='replay' else '0'})
         session.prepare()
-        if snapshot is None:
-            snapshot = session.dir/'save/pre'
         rr.write_control(session.irr_dir, {'purpose':'j514-seeded-acceptance'})
         try:
             if role == 'replay':
                 table = rep.build_replay_table(load_run.Run(paths[0]), session.irr_dir/'irr_replay.lua',
                                                mouse=False, api=[])
             game, status = session.launch_and_enter(attempts=1, timeout=75)
+            if status.get('difficulty') != wanted:
+                raise RuntimeError(f'{role}: menu game difficulty {status.get("difficulty")} != {wanted}')
             pids.append(game.pid)
             if role == 'record':
                 before = status['runs']
@@ -82,14 +87,17 @@ def main():
         if len(found) != 1:
             raise RuntimeError(f'{role}: expected one complete {args.frames}-frame seeded run')
         paths.extend(found)
+        if role == 'record':
+            snapshot = session.dir/'save'/name
     c = rep.compare(*paths)
     result = {k:c[k] for k in ('compared','start_meta_match','first_tick_mismatch','first_divergent_frame',
                                'differing_frames','mt','end_compatible','exact')}
     result['separate_game_pids'] = pids[0] != pids[1]
+    result['difficulties'] = [load_run.Run(p).header['meta']['difficulty'] for p in paths]
     result['distinct_rooms'] = [len({json.loads(r.lines[i])['room_index'] for i, _ in r.room_lines})
                                 for r in map(load_run.Run, paths)]
     reached_end = c['compared'] == args.frames or (c['same_death_frame'] and c['record_end'] == c['replay_end'] == 'death')
-    ok = (result['separate_game_pids'] and reached_end and c['exact']
+    ok = (result['separate_game_pids'] and result['difficulties'] == [wanted,wanted] and reached_end and c['exact']
           and c['first_tick_mismatch'] is None and not c['degraded_skipped']
           and (not args.cross_room or min(result['distinct_rooms']) > 1))
     result['accepted'] = ok
