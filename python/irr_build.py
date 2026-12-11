@@ -87,7 +87,7 @@ J460 = BuildProfile(
     console_close_iters=14,
 )
 
-J514 = replace(J460, id='j514', description='Repentance+ 1.9.7.20.J514 (passive recording)',
+J514 = replace(J460, id='j514', description='Repentance+ 1.9.7.20.J514（离线录制 / 种子局引擎重放）',
                pe_timestamp=1795651007, size_of_image=9781248, console_close_iters=None,
                launch_gate_env='IRR_ALLOW_J514_LAUNCH', test_safety_env={})
 BUILDS = {b.id: b for b in (J746, J460, J514)}
@@ -131,7 +131,7 @@ def build_of_header(header) -> BuildProfile:
     """录制文件 header -> 构建。0.5.2 起 header.build（mod build.lua）：dll = "j460" 或 lua = "repplus" -> j460；
     没有 header.build 的旧录制（0.5.1 及以前）一律是 J746。"""
     b = (header or {}).get('build') or {}
-    if b.get('mode') == 'passive-j514':
+    if b.get('mode') in ('passive-j514','checkpoint-j514-v1'):
         return J514
     if b.get('dll') == 'j460' or b.get('lua') == 'repplus':
         return J460

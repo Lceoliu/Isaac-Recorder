@@ -651,7 +651,7 @@ class GameProcess:
             env.pop('IRR_PASSIVE_J514', None)
         env_keys = ['USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'IRR_DIR', 'IRR_PROC', 'IRR_SAVE_DIR', 'IRR_SAVE_FILES']
         # 测试用故障注入、观测模式只在调用方显式给出时生效（不从外层环境继承，免得回放进程也注入/换了观测模式）
-        for k in ('IRR_FAULT', 'IRR_OBS', 'IRR_FX_OMIT', 'IRR_J514_SEEDED_TRIAL'):
+        for k in ('IRR_FAULT', 'IRR_OBS', 'IRR_FX_OMIT', 'IRR_J514_SEEDED_TRIAL', 'IRR_J514_RESTORE'):
             env.pop(k, None)
         if use_dll:
             env.update(RR_MT_PROFILE=str(prof), RR_MT_LOG_DIR=str(self.log_dir), IRR_MT_DLL=str(copy.dll).replace('\\', '/'))
@@ -962,6 +962,8 @@ def launch_with_retry(copy, irr_dir, log_dir, attempts=6, boot_timeout=90, settl
                 foreign = [m for m in ran if m != MOD_NAME]
                 if foreign:
                     rec['foreign_mods_executed'] = foreign
+                    if copy.build is irr_build.J514:
+                        raise LaunchFailed('Steam 在隔离副本启用了其它 Mod。请关闭副本并重新运行启动器，以禁用新同步的 Mod。')
             boot = read_json(Path(irr_dir) / 'irr_boot.json', {}) or {}
             rec['mod_mt'] = boot.get('mt')
             rec['obs'] = boot.get('obs')
@@ -1675,9 +1677,7 @@ class Session:
         obj = dict(session=self.name, exe_sha256=exe_sha,
                    binaries={k: v['sha256'] for k, v in self.info['copy']['binaries'].items()},
                    game_version=version, mods=mods, options_forced=self.forced_options if self.enforce_options else {},
-                   launch_command=([str(self.copy.launcher), '--launch', str(self.copy.dll)] if self.use_dll else [])
-                   + [str(self.copy.exe), '--luadebug'], host=self.info['host']['hostname'],
-                   save_dir=str(self.save_dir), use_dll=self.use_dll, allow_console=self.allow_console,
+                   use_dll=self.use_dll, allow_console=self.allow_console,
                    dll=dict(sha256=self.info['dll'].get('dll_sha256'), launcher_sha256=self.info['dll'].get('launcher_sha256'),
                             source='engine/j746_rec') if self.use_dll else None)
         write_json(self.irr_dir / 'irr_session.json', obj, compact=True)
@@ -2169,7 +2169,7 @@ def main(argv=None):
                    test_safety=False)  # phase19：真人录制不改局类型、不拦 Steam 统计（自然局照常解锁）
     print(f'[录制] 会话目录 {sess.dir}', flush=True)
     sess.prepare()
-    mode = ('J514 被动录制，不读写 RNG；独立存档' if sess.build is irr_build.J514 else
+    mode = ('J514 只读记录开局 RNG 与逐帧状态；独立存档' if sess.build is irr_build.J514 else
             '精确模式，开局重设 RNG；独立存档' if sess.use_dll else '不带 DLL')
     print(f'[录制] {mode}；存档目录 {sess.save_dir}', 
           flush=True)

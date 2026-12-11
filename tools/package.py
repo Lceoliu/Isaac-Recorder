@@ -42,7 +42,7 @@ def main():
         for name in ('rr_mt.dll','rr_launch.exe'):
             shutil.copyfile(p.native/name,dst/'companion'/name)
         shutil.copyfile(p.minhook_license,dst/'companion/MinHook-LICENSE.txt')
-        for name in ('Start Recorder.cmd','View Recording.cmd','Recover Recording.cmd','README.md'):
+        for name in ('Start Recorder.cmd','View Recording.cmd','Exact Replay.cmd','Recover Recording.cmd','README.md'):
             shutil.copyfile(ROOT/name,dst/name)
         with ZipFile(p.out,'w',ZIP_DEFLATED,compresslevel=6) as z:
             for f in sorted(dst.rglob('*')):

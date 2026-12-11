@@ -25,7 +25,12 @@ def main():
     parser.add_argument('--game', type=Path, required=True)
     parser.add_argument('--companion', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, required=True, help='new directory outside the checkout')
+    parser.add_argument('--frames', type=int, default=180)
+    parser.add_argument('--seed', type=int, default=20171029)
+    parser.add_argument('--cross-room', action='store_true', help='walk through the north door; requires a seed with that door')
     args = parser.parse_args()
+    if args.frames < 90 or not 1 <= args.seed < 2**32:
+        parser.error('use at least 90 frames and a positive 32-bit seed')
     root = args.scratch.resolve()
     if root.is_relative_to(player.ROOT) or root.is_relative_to(args.game.resolve()):
         parser.error('use a fresh scratch directory outside the source and game')
@@ -41,7 +46,7 @@ def main():
                              use_dll=True, raw_policy='stage', init_save_from=snapshot,
                              init_save_exclude=('gamestate1.dat',), test_safety=False,
                              forced_options=dict(rr.FORCED_OPTIONS, PauseOnFocusLost='0'),
-                             extra_env={'IRR_J514_SEEDED_TRIAL':'1','IRR_OBS':'full'})
+                             extra_env={'IRR_J514_SEEDED_TRIAL':'1','IRR_OBS':'full', 'IRR_J514_RESTORE':'1' if role=='replay' else '0'})
         session.prepare()
         if snapshot is None:
             snapshot = session.dir/'save/pre'
@@ -54,29 +59,39 @@ def main():
             pids.append(game.pid)
             if role == 'record':
                 before = status['runs']
-                cmd = game.command(cmd='start', seed_num=20171029, frames=180)
+                cmd = game.command(cmd='start', seed_num=args.seed, frames=args.frames)
                 game.wait_ack(cmd)
                 name = game.wait(lambda s: s['runs'] > before and s.get('in_game'), 30)['run']
+                if args.cross_room:
+                    game.tap('W', 2.7)
                 for key in ('D', 'UP', 'A'):
                     game.tap(key, .35)
                     time.sleep(.2)
+                if args.frames >= 450:
+                    for key in ('D', 'RIGHT', 'W', 'UP'):
+                        game.tap(key, 1.4)
+                        time.sleep(.15)
             else:
-                name, _ = rep.start_replay_run(game, table, 180)
-            game.wait(lambda s: s.get('run') != name or not s.get('in_game'), 40)
+                name, _ = rep.start_replay_run(game, table, args.frames)
+            game.wait(lambda s: s.get('run') != name or not s.get('in_game'), max(40, args.frames / 12 + 20))
         finally:
             if session.g:
                 session.g.close()
             session.finish()
-        found = [p for p in (session.dir/'runs').glob('*.zst') if load_run.Run(p).frames == 180]
+        found = [p for p in (session.dir/'runs').glob('*.zst') if load_run.Run(p).header.get('run') == name]
         if len(found) != 1:
-            raise RuntimeError(f'{role}: expected one complete 180-frame seeded run')
+            raise RuntimeError(f'{role}: expected one complete {args.frames}-frame seeded run')
         paths.extend(found)
     c = rep.compare(*paths)
     result = {k:c[k] for k in ('compared','start_meta_match','first_tick_mismatch','first_divergent_frame',
                                'differing_frames','mt','end_compatible','exact')}
     result['separate_game_pids'] = pids[0] != pids[1]
-    ok = (result['separate_game_pids'] and c['compared'] == 180 and c['exact']
-          and c['first_tick_mismatch'] is None and not c['degraded_skipped'])
+    result['distinct_rooms'] = [len({json.loads(r.lines[i])['room_index'] for i, _ in r.room_lines})
+                                for r in map(load_run.Run, paths)]
+    reached_end = c['compared'] == args.frames or (c['same_death_frame'] and c['record_end'] == c['replay_end'] == 'death')
+    ok = (result['separate_game_pids'] and reached_end and c['exact']
+          and c['first_tick_mismatch'] is None and not c['degraded_skipped']
+          and (not args.cross_room or min(result['distinct_rooms']) > 1))
     result['accepted'] = ok
     text = json.dumps(result, ensure_ascii=False, indent=2)
     (root/'result.json').write_text(text+'\n', encoding='utf-8')

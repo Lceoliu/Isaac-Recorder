@@ -76,6 +76,9 @@ ControlBlock* gBlock = nullptr;
 HANDLE gMapping = nullptr;
 std::uint8_t* gBase = nullptr;
 volatile LONG gMtReady = 0;
+bool gJ514Checkpoint = false;
+bool gJ514Replay = false;
+int gJ514Restores = 0;
 std::uint32_t gTimeStamp = 0;
 std::uint32_t gImageSize = 0;
 char gProfile[MAX_PATH] = {};
@@ -730,8 +733,16 @@ DWORD WINAPI initThread(LPVOID) {
   st = MH_EnableHook(target);
   if (st != MH_OK) { setStatus(kStatusHookFailed, "ERROR:profile hook enable"); return 0; }
   if (passive) {
+    // Fixed retail J514 process-wide MT stream. Its cursor is NOT adjacent
+    // to its 624 words (unlike an item pool's ordinary MTRNG object).
+    // No executable bytes are changed and no engine function is called.
+    gRvaState = 0x8A0D20;
+    gRvaCursor = 0x85D454;
+    char mode[8]{};
+    gJ514Replay = GetEnvironmentVariableA("IRR_J514_RESTORE", mode, sizeof(mode)) == 1 && mode[0] == '1';
+    gJ514Checkpoint = true;
     gBlock->hooks_mask = kHookProfile;
-    setStatus(kStatusActive, "OK J514 Windows profile redirection only; game-memory features disabled");
+    setStatus(kStatusActive, "OK J514 isolated profile; MT checkpoint observation");
     return 0;
   }
   std::uint32_t mask = kHookProfile;
@@ -960,8 +971,45 @@ std::uint32_t hashWords(const std::uint32_t* w) {
 }
 
 // Lua: cursor, hash, reads = RRMT_State()   （只读，不推进 MT；hash 与 mtHash 相同口径；身份门没过：不返回值）
+
+// These two fixed-format operations cannot choose an address or launch/attach
+// to a process. Only the matched J514 companion can use them. Reading is passive.
+extern "C" __declspec(dllexport) int RRMT_J514Checkpoint(void* L) {
+  if (!gJ514Checkpoint || !loadLua()) return 0;
+  std::uint32_t state[625];
+  if (stableSnapshot(state) >= 8 || state[624] > 624) return 0;
+  char hex[5000];
+  for (int i=0; i<625; ++i) for (int j=0; j<8; ++j)
+    hex[i*8+j]="0123456789abcdef"[(state[i] >> (28-4*j)) & 15];
+  gLua.pushlstring(L, hex, sizeof(hex));
+  return 1;
+}
+extern "C" __declspec(dllexport) int RRMT_J514RestoreCheckpoint(void* L) {
+  if (!gJ514Checkpoint || !gJ514Replay || gJ514Restores >= 2 || !loadLua()) return 0;
+  size_t n=0;
+  const char* hex=gLua.checklstring(L,1,&n);
+  if (!hex || n!=5000) return 0;
+  std::uint32_t state[625]{}, any=0;
+  for (int i=0;i<625;++i) {
+    for (int j=0;j<8;++j) {
+      char c=hex[i*8+j];
+      unsigned digit;
+      if (c>='0' && c<='9') digit=c-'0';
+      else if (c>='a' && c<='f') digit=c-'a'+10;
+      else return 0;
+      state[i]=state[i]*16u+digit;
+    }
+    if (i<624) any|=state[i];
+  }
+  if (!any || state[624]>624) return 0;
+  std::memcpy(gBase+gRvaState,state,624*sizeof(state[0]));
+  std::memcpy(gBase+gRvaCursor,&state[624],sizeof(state[0]));
+  ++gJ514Restores;
+  // Read back from the engine, not the argument.
+  return RRMT_J514Checkpoint(L);
+}
 extern "C" __declspec(dllexport) int RRMT_State(void* L) {
-  if (!loadLua() || !gMtReady) return 0;
+  if (!loadLua() || (!gMtReady && !gJ514Checkpoint)) return 0;
   static std::uint32_t words[625];
   const int reads = stableSnapshot(words);
   gLua.pushinteger(L, words[624]);

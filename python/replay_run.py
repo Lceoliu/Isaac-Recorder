@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -450,11 +451,92 @@ def start_meta(header):
                 is_custom_run=((m.get('seeds') or {}).get('is_custom_run')))
 
 
+def valid_j514_checkpoint(value):
+    return (isinstance(value,str) and re.fullmatch('[0-9a-f]{5000}',value) is not None
+            and value[:-8].strip('0') != '' and int(value[-8:],16) <= 624)
+
+
+def j514_eligibility(run):
+    h = run.header
+    if (h.get('build') or {}).get('mode') != 'checkpoint-j514-v1':
+        raise ValueError('旧 J514 录像没有引擎 RNG 检查点；可离线查看，不能精确重算。')
+    cps = (h.get('mt') or {}).get('checkpoints') or {}
+    if not all(valid_j514_checkpoint(cps.get(k)) for k in ('player_init','game_started')):
+        raise ValueError('缺少有效的 J514 开局 RNG 检查点。')
+    meta=h['meta']
+    if h.get('continued') or record_custom_run(run) is not True:
+        raise ValueError('J514 引擎重放目前支持从头开始的种子局；自然局或续局请用离线查看。')
+    if len(meta.get('players', [])) != 1 or meta.get('difficulty') != 0 or meta.get('challenge') not in (None,0) or meta.get('greed_mode'):
+        raise ValueError('J514 引擎重放仅支持普通模式、离线单人。')
+    if (meta.get('options') or {}).get('MouseControl') or console_commands(run) or api_records(run):
+        raise ValueError('J514 不支持鼠标射击、控制台或第三方脚本录像。')
+    if (h.get('mode') != 'record' or h.get('obs') != 'full' or not run.end or run.partial_tail or not run.frames
+            or run.degraded_frames or run.frame_gaps or run.input_missing_frames):
+        raise ValueError('录像缺帧、输入或完整观测，不能精确重放。')
+    seed=meta['seeds']['start_seed_string']
+    if not re.fullmatch(r'[A-Z0-9]{4} [A-Z0-9]{4}',seed):
+        raise ValueError('不是有效的游戏种子字符串。')
+    return cps
+
+
+def j514_replay_data(run,path,inject_pauses=True,align_engine_pauses=True):
+    """JSON only: no Lua evaluation, console commands, mod API calls or user-provided actions."""
+    cps=j514_eligibility(run)
+    data=dict(checkpoints={k:cps[k] for k in ('player_init','game_started')},ticks={},spawns={},extras={},pauses={})
+    changes=0; occurrences={}; last_gf=None
+    for n,line in sorted(run.frame_line.items()):
+        frame=json.loads(run.lines[line])
+        for entry in frame.get('tk',[]):
+            if not isinstance(entry,list): continue
+            kind=entry[0]
+            if not isinstance(kind,str) or not re.fullmatch(r'(?:i[0-9]*|u)',kind):
+                raise ValueError('未知输入 tick 类型')
+            for who,triples in entry[1] or ():
+                if not 0 <= int(who) <= 3 or len(triples)>12:
+                    raise ValueError('无效玩家输入')
+                arr={}
+                for i,(value,pressed,triggered) in enumerate(triples):
+                    for key,x in ((i+1,pressed),(i+13,triggered),(i+25,value)):
+                        if x is not None:
+                            if not isinstance(x,(bool,int,float)): raise ValueError('非数值输入')
+                            arr[key]=x
+                data['ticks'].setdefault(n,{}).setdefault(kind,{})[int(who)]=arr
+                changes+=1
+            if len(entry)>2 and entry[2]:
+                # Moving/firing across a door can also produce a global menu-direction
+                # query in the same tick. Preserve it, but never replay a join or OS setting.
+                extras=[]
+                for hook,action,who,value in entry[2]:
+                    if (hook not in (0,1,2) or who not in (-2,-1,0,1,2,3) or not isinstance(value,(int,float))
+                            or action not in (*range(16),18,*range(20,30))):
+                        raise ValueError('录像包含不支持的全局操作，不能精确重放。')
+                    extras.append([hook,action,who,value])
+                data['extras'].setdefault(n,{})[kind]=extras
+        for t,v,s,sd,gf in frame.get('sp',[]):
+            if gf!=last_gf: occurrences={}; last_gf=gf
+            key=f'{int(gf)}:{int(t)}.{int(v)}.{int(s)}'
+            occurrences[key]=occurrences.get(key,0)+1
+            data['spawns'][f'{key}:{occurrences[key]}']=int(sd)
+    plans, skipped=menu_pauses(run)
+    for pl in plans if inject_pauses else []:
+        data['pauses'].setdefault(pl['n'],[]).append(dict(open=pl['open'],open_action=pl['open_action'],
+                    unpause_rs=pl['unpause_rs'] if pl['unpause_rs'] is not None else 1000000000))
+    if align_engine_pauses:
+        for pl in skipped:
+            if pl['unpause_rs']>=1:
+                data['pauses'].setdefault(pl['n'],[]).append(dict(engine=True,unpause_rs=pl['unpause_rs']))
+    Path(path).with_suffix('.json').write_text(json.dumps(data,separators=(',',':'),allow_nan=False),encoding='utf-8')
+    return dict(start='seed '+run.header['meta']['seeds']['start_seed_string'],pre=start_character(run),frames=run.last_n,
+                menu_pauses=plans if inject_pauses else [],tick_changes=changes,format='j514-input-json-v1')
+
+
 def build_replay_table(run: load_run.Run, path_out, inject_pauses=True, align_engine_pauses=True, inject_extras=False,
                        mouse=True, api=None, inject_restart=True):
     """mouse：把录制的鼠标流写进回放表（mod 经 rr_mt.dll 的 RRMT_SetMouse 还原给引擎，phase8-mouse）。
     api：回放时禁用、由 replay.lua 代为调用的 mod 目录名（api_mods(run)）；None/空 = 回放表没有 api 段。"""
     h = run.header
+    if irr_build.build_of_header(h) is irr_build.J514:
+        return j514_replay_data(run,path_out,inject_pauses,align_engine_pauses)
     restart_action = irr_build.build_of_header(h).action_restart  # phase17：J746 16，J460 18
     seed = h['meta']['seeds']['start_seed_string']
     salts = mt_salts(h)
@@ -769,6 +851,9 @@ def compare(rec_path, rep_path):
     sa, sb = start_meta(A.header), start_meta(B.header)
     res['start_meta'] = dict(record=sa, replay=sb)
     res['start_meta_match'] = sa == sb
+    j514 = irr_build.build_of_header(A.header) is irr_build.J514
+    def inputs(frame):
+        return [(t.kind, t.inputs, t.extra) for t in frame.ticks] if j514 else [(t.kind, t.inputs) for t in frame.ticks]
     res['zero_frame_record'] = A.frames == 0
     firsts = {k: None for k in LAYERS}
     counts = {k: 0 for k in LAYERS}
@@ -794,7 +879,7 @@ def compare(rec_path, rep_path):
         if fa.degraded or fb.degraded or fa.digest is None or fb.digest is None:
             # 退化帧（0.5.0：观测构建出错，输入/MT 照写）：没有 digest 可比，只比 MT 与 tick
             degraded_skipped.append(fa.n)
-            if tick_diff is None and [(t.kind, t.inputs) for t in fa.ticks] != [(t.kind, t.inputs) for t in fb.ticks]:
+            if tick_diff is None and inputs(fa) != inputs(fb):
                 tick_diff = dict(frame=fa.n, record=[t.kind for t in fa.ticks][:14], replay=[t.kind for t in fb.ticks][:14],
                                  n_record=len(fa.ticks), n_replay=len(fb.ticks))
             continue
@@ -816,7 +901,7 @@ def compare(rec_path, rep_path):
         for nm, fr in (('record', fa), ('replay', fb)):
             if death[nm] is None and fr.players and fr.players[0].get('dead'):
                 death[nm] = fr.n
-        if tick_diff is None and [(t.kind, t.inputs) for t in fa.ticks] != [(t.kind, t.inputs) for t in fb.ticks]:
+        if tick_diff is None and inputs(fa) != inputs(fb):
             # 菜单暂停帧的 tick 列表可有上千项：只留前后各 6 个与总数
             def kinds(fr):
                 ks = [t.kind for t in fr.ticks]
@@ -857,6 +942,12 @@ def compare(rec_path, rep_path):
     res['exact'] = (all(firsts[k] is None for k in LAYERS) and mt_first is None and mt_missing == 0 and same_len
                     and res['end_compatible'] and res['mt']['reseeds_match'] is True and res['start_meta_match']
                     and misaligned == 0 and not A.input_missing_frames and not A.frame_gaps)
+    if j514:
+        res['exact'] = bool(res['exact'] and n > 0 and tick_diff is None and not degraded_skipped and
+                            not B.frame_gaps and not B.input_missing_frames and not mouse_count and A.end and B.end and
+                            not A.partial_tail and not B.partial_tail and A.header.get('obs') == B.header.get('obs') == 'full' and
+                            A.header.get('mode') == 'record' and B.header.get('mode') == 'replay' and
+                            (A.header.get('build') or {}).get('mode') == 'checkpoint-j514-v1')
     res['exact_note'] = (f'录制有 {len(degraded_skipped)} 个退化帧：这些帧没有 digest，只比了 MT 与 tick'
                          if degraded_skipped and res['exact'] else None)
     res['pause_report'] = pause_report(A, B, firsts, mt_first)
@@ -937,6 +1028,10 @@ def reseeds_match(ha, hb):
     (cursor, hash) 也要相同（第一次 reseed 前的 MT 是进程开机以来的历史，本来就不同）。
     返回 True / False / None（任一方没有 MT）。"""
     ma, mb = ha.get('mt') or {}, hb.get('mt') or {}
+    if (ha.get('build') or {}).get('mode') == 'checkpoint-j514-v1':
+        ac, bc = ma.get('checkpoints') or {}, mb.get('checkpoints') or {}
+        return (all(valid_j514_checkpoint(ac.get(k)) and ac[k]==bc.get(k)
+                    for k in ('player_init','game_started')) and (hb.get('build') or {}).get('mode') == 'checkpoint-j514-v1')
     if not (ma.get('available') and mb.get('available')):
         return None
     ra, rb = ma.get('reseeds') or [], mb.get('reseeds') or []
@@ -1050,7 +1145,7 @@ def resolve_build(run, build=None):
     （J746 录制不能在 J460 副本上回放，反之亦然：地址、存档格式、ButtonAction 编号都不同）。"""
     rec_build = irr_build.build_of_header(run.header)
     if rec_build is irr_build.J514:
-        raise ValueError('J514 被动录像仅支持读取状态和离线查看，不支持引擎精确回放。')
+        j514_eligibility(run)
     if build in (None, ''):
         return rec_build
     b = irr_build.get(build)
@@ -1079,6 +1174,8 @@ def run_replay(rec_path, name, out_root, attempts=6, timeout_s=None, use_dll=Tru
     turbo_env(turbo)  # 模式名不对就在启动前报错
     run = load_run.Run(rec_path)
     build = resolve_build(run, build)
+    if build is irr_build.J514 and (not use_dll or turbo or inject_extras):
+        raise ValueError('J514 回放仅使用配套组件和正常速度。')
     issues = replayability(run, continue_save)
     continued = bool(run.header.get('continued'))
     if continued:
@@ -1098,7 +1195,7 @@ def run_replay(rec_path, name, out_root, attempts=6, timeout_s=None, use_dll=Tru
     sess = rr.Session(name, out_root, copy_root=copy_root, raw_policy='keep', use_dll=use_dll,
                       init_save_from=init_from, init_save_exclude=exclude,
                       extra_env=dict(replay_env(turbo, mouse and use_dll, affinity if use_dll else None, build=build),
-                                     **rr.obs_env(obs, fx_omit)),
+                                     **rr.obs_env(obs, fx_omit), **({'IRR_J514_RESTORE':'1'} if build is irr_build.J514 else {})),
                       forced_options=forced_options or dict(rr.FORCED_OPTIONS, PauseOnFocusLost='0'), build=build)
     if disable_mods == 'auto':
         api_set = api_mods(run)
@@ -1115,7 +1212,7 @@ def run_replay(rec_path, name, out_root, attempts=6, timeout_s=None, use_dll=Tru
         raise
     # 录制以死亡结束时多给 90 帧，让回放局自己走到 MC_POST_GAME_END（比较"是否同帧死亡"）
     limit_frames = run.last_n + (90 if (run.end or {}).get('reason') == 'death' else 0)
-    ctl = dict(purpose='replay', source=str(rec_path))
+    ctl = {'purpose':'j514-local-replay'} if build is irr_build.J514 else dict(purpose='replay', source=str(rec_path))
     if continued:
         # 续局：本进程第一个开出的局（菜单 Enter 续上的局）就是回放局
         ctl['menu_run'] = dict(replay=True, frames=limit_frames)

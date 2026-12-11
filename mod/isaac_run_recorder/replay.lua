@@ -22,11 +22,25 @@
 -- 注入覆盖玩家实体的 12 个动作；全局查询只在菜单暂停的开菜单 tick 注入一次（R.global）。
 local M = {}
 
-function M.load(path)
-	local chunk, err = loadfile(path)
-	if not chunk then return nil, err end
-	local ok, tbl = pcall(chunk)
-	if not ok then return nil, tbl end
+function M.load(path, data_only)
+    local tbl
+    if data_only then
+        local fh=assert(io.open(path, "rb")); local raw=fh:read("*a"); fh:close()
+        local data=require("json").decode(raw)
+        local function keys(t)
+            if type(t) ~= "table" then return t end
+            local out={}; for k,v in pairs(t) do out[tonumber(k) or k]=keys(v) end
+            return out
+        end
+        -- Fixed data schema. Never accept scripts, console commands or mod API calls.
+        tbl={ticks=keys(data.ticks),spawns=data.spawns,extras=keys(data.extras),pauses=keys(data.pauses),
+             checkpoints=data.checkpoints,custom_run=true,cmds={}}
+    else
+        local chunk, err=loadfile(path)
+        if not chunk then return nil, err end
+        local ok; ok,tbl=pcall(chunk)
+        if not ok then return nil,tbl end
+    end
 	local R = {tbl = tbl, cur = {}, occ_gf = -1, occ = {}, pinned = 0, unpinned = 0, active = false,
 		folded = 0, fold_frame = -1, fold_done = {}, pause_opens = 0, pause_unpauses = 0, remapped = 0, close_requests = 0,
 		engine_pauses = 0, start_pos_pinned = 0, start_pos_moved = 0, pinstat = {}, pinlog = {}}

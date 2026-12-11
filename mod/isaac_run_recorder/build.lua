@@ -67,7 +67,7 @@ end
 
 -- 是否必须保持惰性；第二个返回值是原因。J746（非 Repentance+）恒为 false。
 function M.inert()
-    -- J514: player-only observation in a clean copy. No RNG, input override or automation.
+    -- J514: observe solo runs; checkpoint restoration is limited to dedicated seeded playback.
     if M.passive then return Game():GetNumPlayers() > 1, "single-player recording only" end
 	if not M.repplus then return false, nil end
 	local on = M.online_now()
@@ -80,7 +80,7 @@ end
 -- header.build
 function M.header()
 	return {lua = M.lua, dll = M.dll, online_probe = M.online_now(), features = M.features, luadebug = M.luadebug,
-		mode = M.passive and "passive-j514" or nil, repplus = M.repplus, reason = M.reason, safety = M.safety()}
+		mode = M.checkpoints and "checkpoint-j514-v1" or (M.passive and "passive-j514" or nil), repplus = M.repplus, reason = M.reason, safety = M.safety()}
 end
 
 return M

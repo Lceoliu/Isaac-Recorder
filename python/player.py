@@ -88,7 +88,64 @@ def prepare(folder, data, native):
         shutil.copyfile(native / dest.name, dest)
     rr.ensure_required_options(copy.profile_save_dir / 'options.ini', dict(b.required_options, EnableMods='1'))
     copy.install_mod()
+    if b is irr_build.J514:
+        # Steam may populate subscribed mods on launch. Disable them in the
+        # isolated copy before boot, without copying their code or touching Steam.
+        names = {p.name for p in copy.mods.iterdir() if p.is_dir()}
+        for game in steam_games():
+            names.update(p.name for p in (game/'mods').glob('*_*') if p.is_dir() and re.search(r'_\d+$', p.name))
+        for name in names - {rr.MOD_NAME}:
+            target = copy.mods/name
+            target.mkdir(exist_ok=True)
+            (target/'disable.it').touch(exist_ok=True)
     return copy
+
+def replay_local(path):
+    import load_run
+    import replay_run as rep
+    path = Path(os.path.abspath(path))
+    sessions = DATA / 'sessions'
+    if path.parent.parent.parent != sessions or path.parent.name != 'runs' or not re.fullmatch(r'run-[0-9]+\.jsonl\.zst', path.name):
+        raise ValueError('请选择本录制包 Recordings/sessions/<会话>/runs 下的原始录像；单个分享文件请用 View Recording.cmd。')
+    session = path.parent.parent
+    rr.private_tree(session)
+    rec = next((r for r in (rr.read_json(session/'session.json') or {}).get('runs',[]) if r.get('file') == 'runs/' + path.name), None)
+    if not rec or not rec.get('verified') or rec.get('zst_sha256') != rr.sha256_file(path):
+        raise ValueError('未找到匹配的本地归档记录，或录像已改变。')
+    run = load_run.Run(path)
+    rep.resolve_build(run, 'j514')
+    proc = run.header.get('proc','')
+    if (not re.fullmatch(r'p\d+-\d+', proc)
+            or rr.mods_executed(session/'game'/(proc+'.log.txt')) != [rr.MOD_NAME]):
+        raise ValueError('无法确认这段录像只运行了录制 Mod；请使用离线查看。')
+    if not re.fullmatch(r'run-[a-zA-Z0-9-]+', rec['lua_name']):
+        raise ValueError('无效的局标识。')
+    snapshot = session/'save'/rec['lua_name']
+    manifest = rr.read_json(snapshot/'manifest.json')
+    if not manifest or manifest.get('late') is not False or not manifest.get('files'):
+        raise ValueError('没有及时保存的开局快照，无法精确重算。')
+    for name, entry in manifest['files'].items():
+        digest = entry.get('sha256', '')
+        if (name not in irr_build.J514.save_copy_files
+                or not re.fullmatch('[0-9a-f]{64}', digest)
+                or entry.get('blob') != '../blobs/' + digest + '.zst'):
+            raise ValueError('会话快照不是本启动器的本地存档格式。')
+    area = DATA/'Playback'
+    copy = prepare(DATA/'j514'/'game', area, ROOT/'companion')
+    os.environ['IRR_ALLOW_J514_LAUNCH'] = '1'
+    name = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    print('正在独立副本中重算；请勿在游戏窗口操作。', flush=True)
+    sess, info = rep.run_replay(path, name, area/'sessions', attempts=2, copy_root=copy.root,
+                                init_save=snapshot, mouse=False, disable_mods='none', build='j514')
+    if info.get('error') or not info.get('replay_file'):
+        raise RuntimeError(info.get('error') or '没有生成可比对的回放。')
+    result = rep.compare(path, info['replay_file'])
+    report = sess.dir/'comparison.json'
+    rr.write_json(report, result)
+    print(f"{'精确一致' if result['exact'] else '未通过精确校验'}：{result['compared']} 帧；"
+          f"三层分歧帧数 {result['differing_frames']}；MT 分歧 {result['mt']['differing_frames']}。\n报告：{report}")
+    return 0 if result['exact'] else 2
+
 
 def main(argv=None):
     if hasattr(sys.stdout, 'reconfigure'):
@@ -98,7 +155,10 @@ def main(argv=None):
     ap.add_argument('--prepare-only', action='store_true')
     ap.add_argument('--self-test', action='store_true')
     ap.add_argument('--recover', type=Path)
+    ap.add_argument('--replay', nargs='?', const='', help='在独立 J514 副本中精确重算本地种子局')
     a = ap.parse_args(argv)
+    if a.replay is not None:
+        return replay_local(a.replay or input('拖入本包记录的 J514 种子局 .jsonl.zst，按回车：').strip().strip('"'))
     if a.self_test:
         import zstandard
         import load_run
@@ -128,6 +188,8 @@ def main(argv=None):
     b = identify(folder)
     print(f'{b.description}\n只录制离线单人游戏；使用独立空白存档，不导入原存档或其它 Mod。')
     print('游戏仍使用自己的 Steam 客户端；完全断网请先切换 Steam 离线模式。')
+    if b is irr_build.J514:
+        print('需要引擎重放时，请选普通难度，在选角时输入种子，从头开单人局；自然局和续局仍可逐帧查看。')
     if not a.prepare_only:
         print('关闭游戏会自动归档到：', DATA/'sessions')
         if input('回车开始，输入 q 取消：').strip().lower() == 'q': return 0

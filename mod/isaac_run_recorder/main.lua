@@ -17,7 +17,7 @@ if not os or not os.getenv or not io or not io.open then
     disabled("Open Start Recorder.cmd")
     return
 end
-local VERSION = "0.6.0-beta.1"  -- 0.5.3（phase20）：Repentance+ 写 ev con（控制台状态变化），回放在同一次迭代开/关真实控制台；J746 不变
+local VERSION = "0.6.0-beta.2"  -- 0.5.3（phase20）：Repentance+ 写 ev con（控制台状态变化），回放在同一次迭代开/关真实控制台；J746 不变
 -- 0.5.2（phase17）：header.build、Repentance+ 构建检测与在线局惰性；J746 录制/回放行为不变
 local SCHEMA = "isaac-run-v1"
 local game = Game()
@@ -84,7 +84,19 @@ end
 -- E3/E4/E7：全局 MT reseed 与每帧 MT 校验（需要注入的 rr_mt.dll；没有就 available=false，照常录制）
 local MT = load_module("mt")
 local PASSIVE = getenv("IRR_PASSIVE_J514") == "1"
-if PASSIVE then MT.hash = ST.hash; MT.reason = "passive-j514" else pcall(MT.init, getenv, ST.hash) end
+if PASSIVE then
+    MT.hash = ST.hash
+    local dll = getenv("IRR_MT_DLL")
+    if dll and package and package.loadlib then
+        MT.snapshot = package.loadlib(dll, "RRMT_J514Checkpoint")
+        MT.state_fn = package.loadlib(dll, "RRMT_State")
+        if getenv("IRR_J514_RESTORE") == "1" then
+            MT.restore = package.loadlib(dll, "RRMT_J514RestoreCheckpoint")
+        end
+    end
+    MT.available = MT.snapshot ~= nil and MT.state_fn ~= nil and MT.state_fn() ~= nil
+    MT.reason = MT.available and "J514 read-only observation" or "passive-j514"
+else pcall(MT.init, getenv, ST.hash) end
 -- phase17：构建检测（REPENTANCE_PLUS 全局 + rr_mt.dll 的 RRMT_Build）与 Repentance+ 在线局惰性（build.lua）。
 -- J746 上 BUILD.repplus = false，下面所有 BUILD.repplus 分支都不走，行为与 0.5.1 相同（只多 header.build 字段）。
 local BUILD = load_module("build")
@@ -93,7 +105,7 @@ if BUILD.repplus and not PASSIVE and BUILD.online_now() == nil then
     disabled("Companion missing - open Start Recorder.cmd")
     return
 end
-if PASSIVE then BUILD.passive = true end
+if PASSIVE then BUILD.passive = true; BUILD.checkpoints = MT.available end
 local inert_now  -- Repentance+ 在线局惰性判断（定义在 MC_POST_PLAYER_INIT 之前；MC_POST_UPDATE 里也用）
 local function read_file(path)
 	local fh = io.open(path, "r")
@@ -783,8 +795,24 @@ inert_now = function()
 	return on
 end
 
+local early_checkpoint
+local function checkpoint(phase)
+    if not MT.available or not MT.snapshot then return nil end
+    local replaying = H and RP and H.next_is_replay()
+    if not replaying then return MT.snapshot() end
+    -- Replay only in our locally scripted, seeded solo game. No checkpoint
+    -- restoration in ordinary recording, menu runs, multiplayer or continues.
+    local checkpoints = RP.tbl.checkpoints
+    if not (MT.restore and checkpoints and checkpoints[phase] and game:GetNumPlayers() <= 1
+            and game:GetSeeds():IsCustomRun()) then return nil end
+    return MT.restore(checkpoints[phase])
+end
 mod:AddCallback(ModCallbacks.MC_POST_PLAYER_INIT, guarded("player_init", function()
-	if PASSIVE or (BUILD.repplus and inert_now()) then return end
+    if PASSIVE then
+        if early_checkpoint == nil and game:GetFrameCount() == 0 then early_checkpoint = checkpoint("player_init") end
+        return
+    end
+    if (BUILD.repplus and inert_now()) then return end
 	if H then diag("player_init", nil) end
 	-- phase11：回放局（录制是自然局）在楼层生成之前清掉"自定义种子局"标记（replay.lua R.fix_custom_run）
 	if H and RP and RP.fix_custom_run and not S.custom_fixed and game:GetFrameCount() == 0 and H.next_is_replay() then
@@ -813,7 +841,13 @@ end))
 
 local function mt_on_game_started(continued)
 	local hdr = MT.header_base()
-	if PASSIVE then hdr.rule = "observe only; no RNG access"; hdr.continued = continued == true; return hdr end
+	if PASSIVE then
+        hdr.rule = "J514 global MT19937 checkpoints v1"
+        hdr.continued = continued == true
+        hdr.checkpoints = {player_init=early_checkpoint, game_started=checkpoint("game_started")}
+        early_checkpoint = nil
+        return hdr
+    end
 	hdr.continued = continued == true
 	hdr.rule = "seeded_with = StartSeed xor salt; new run: first POST_PLAYER_INIT (gf=0) + POST_GAME_STARTED (same salt); "
 		.. "continued: first POST_PLAYER_INIT while no run is open (gf>0, after the save is loaded, before the start room and "
@@ -993,15 +1027,17 @@ local ctx = {
 }
 -- Development-only two-process acceptance trial. The normal J514 player does not load the harness.
 local seeded_trial = PASSIVE and getenv("IRR_J514_SEEDED_TRIAL") == "1"
-if S.writable and (not PASSIVE or seeded_trial) then
+local local_replay = PASSIVE and MT.restore ~= nil and getenv("IRR_J514_RESTORE") == "1"
+if S.writable and (not PASSIVE or seeded_trial or local_replay) then
 	local ctl = read_file(OUT .. "/irr_control.json")
-	if ctl and (not PASSIVE or ctl:match('^%s*{"purpose":"j514%-seeded%-acceptance"}%s*$')) then
+	if ctl and (not PASSIVE or (seeded_trial and ctl:match('^%s*{"purpose":"j514%-seeded%-acceptance"}%s*$')) or
+                           (local_replay and ctl:match('^%s*{"purpose":"j514%-local%-replay"}%s*$'))) then
 		local ok, h = pcall(function() return load_module("harness")(ctx, ctl) end)
 		if ok then H = h else fail("harness_load", h) end
 		if H and S.register_diag then S.register_diag() end
-		local rpath = OUT .. "/irr_replay.lua"
+		local rpath = OUT .. (PASSIVE and "/irr_replay.json" or "/irr_replay.lua")
 		if read_file(rpath) then
-			local ok2, rp = pcall(function() return load_module("replay").load(rpath) end)
+			local ok2, rp = pcall(function() return load_module("replay").load(rpath, PASSIVE) end)
 			if ok2 and rp then RP = rp; ctx.replay_obj = rp; if rp.set_api then rp.set_api(API, fail, line) end else fail("replay_load", rp) end
 		end
 		-- 观战模式 / 实录导出（replay_run.py --watch / --capture 放置 irr_watch.json）：只在回放时加载

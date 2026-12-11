@@ -36,3 +36,30 @@ def test_j514_recording_cannot_be_replayed_as_j460():
     with pytest.raises(ValueError,match='J514'):
         replay_run.resolve_build(run, None)
 
+
+def test_j514_matching_requires_two_valid_checkpoints():
+    from replay_run import reseeds_match
+    good = '00000001' * 624 + '00000270'
+    def header(a,b):
+        return {'build':{'mode':'checkpoint-j514-v1'}, 'mt':{'checkpoints':{'player_init':a,'game_started':b}}}
+    assert reseeds_match(header(good,good),header(good,good))
+    for bad in ('', None, '0'*5000, good[:-8]+'00000271', good[:-1]+'z'):
+        assert not reseeds_match(header(bad,good),header(bad,good))
+    assert not reseeds_match(header(good,good),header(good,good[:-1]+'1'))
+
+
+@pytest.mark.parametrize('case', ['natural','continue','hard','mouse','coop','partial','replay','fxkey'])
+def test_j514_rejects_unsupported_runs_before_launch(case):
+    from types import SimpleNamespace
+    from replay_run import j514_eligibility
+    good = '00000001'*625
+    meta = dict(difficulty=int(case=='hard'), players=[{}]*(2 if case=='coop' else 1),
+                seeds=dict(is_custom_run=case!='natural',start_seed_string='ABCD EFGH'),
+                options=dict(MouseControl=case=='mouse'))
+    run = SimpleNamespace(header=dict(build={'mode':'checkpoint-j514-v1'}, mt={'checkpoints':dict(player_init=good, game_started=good)},
+                            mode='replay' if case=='replay' else 'record', obs='fxkey' if case=='fxkey' else 'full',
+                            continued=case=='continue', meta=meta), end={'reason':'exit'}, partial_tail=case=='partial',
+                          frames=180, event_lines={}, degraded_frames=[], frame_gaps=[], input_missing_frames=[])
+    with pytest.raises(ValueError):
+        j514_eligibility(run)
+
