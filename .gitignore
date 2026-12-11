@@ -1,0 +1,27 @@
+# 本机配置
+local.json
+
+# 数据目录的默认位置（真正的数据放在仓库外，见 README）
+/data/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# DLL 构建产物（engine/j746_rec/build.py --out 指到仓库内时）
+*.dll
+*.exe
+*.o
+*.obj
+build.json
+zig-local-cache/
+.zig-cache/
+/Recordings/
+/dist/
+/companion/
+/runtime/
+*.log
+*.zst
+*.zip
+/sessions/

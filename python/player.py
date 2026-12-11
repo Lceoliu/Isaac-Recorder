@@ -1,0 +1,150 @@
+"""Portable launcher. No network requests; all game and session data stay on this computer."""
+import argparse
+import datetime
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import uuid
+import winreg
+
+import irr_build
+import irr_config
+import run_recording as rr
+
+ROOT = irr_config.REPO_ROOT
+DATA = ROOT / 'Recordings'
+GAME_FILES = '''isaac-ng.exe isaac-ng_repentance.exe Galaxy.dll Lua5.3.3r.dll Lua5.3.3f.dll lua51.dll
+steam_api.dll EOSSDK-Win32-Shipping.dll curl-ca-bundle.crt dbghelp.dll libcurl.dll libogg.dll
+libtheora.dll libtheoraplayer.dll libvorbis.dll msvcp100.dll msvcp110.dll msvcr100.dll
+msvcr110.dll OpenAL32.dll vccorlib110.dll'''.split()
+DIGESTS = {
+    'j514':'c8337b957b7805aee1eac0c49cc7a8ea7ba2e195c7f84a0ab41051406df9426a',
+    'j460':'3bdfc8bae0dc7e334b76009d0ad45dfbb16ee5f00c06ffbc3a0094e34d44616b',
+    'j746':'617646e6c5783a14701f61f56fecde17143b574611aae14492670ab521b8ceed',
+}
+
+def steam_games():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam') as key:
+            steam = Path(winreg.QueryValueEx(key, 'SteamPath')[0])
+    except FileNotFoundError:
+        return []
+    libraries = [steam]
+    vdf = steam / 'steamapps/libraryfolders.vdf'
+    if vdf.exists():
+        libraries.extend(Path(x.replace('\\\\', '\\')) for x in re.findall(r'"path"\s+"([^"]+)"', vdf.read_text('utf-8')))
+    return [p / 'steamapps/common/The Binding of Isaac Rebirth' for p in dict.fromkeys(libraries)]
+
+def identify(folder):
+    for b in (irr_build.J514, irr_build.J746):
+        exe = folder / b.exe_name
+        if exe.is_file():
+            profile = irr_build.detect_exe(exe)
+            if profile and rr.sha256_file(exe) == DIGESTS[profile.id]:
+                return profile
+    raise ValueError('未识别此游戏版本。支持 Rep J746、Rep+ J460 / J514；不会启动未知版本。')
+
+def prepare(folder, data, native):
+    folder = folder.resolve()
+    b = identify(folder)
+    data = Path(os.path.abspath(data))
+    if data.resolve().is_relative_to(folder) or folder.is_relative_to(data.resolve()):
+        raise ValueError('录制包和游戏安装目录必须分开。')
+    # Check parents without traversing old, potentially large session archives.
+    rr.private_tree_parents(data)
+    for writable in ('sessions',):
+        rr.private_tree_parents(data / writable)
+    slot = data / b.id
+    rr.private_tree(slot)
+    if not slot.exists():
+        data.mkdir(parents=True, exist_ok=True)
+        # Exclusive staging directory: a partial copy is never used as an installed game.
+        stage = data / ('.setup-' + uuid.uuid4().hex)
+        game = stage / 'game'
+        game.mkdir(parents=True)
+        print('首次准备：正在复制游戏资源到录制包旁，请勿关闭窗口。', flush=True)
+        for name in GAME_FILES:
+            src = folder / name
+            if src.is_file() and (not name.endswith('.exe') or name == b.exe_name):
+                shutil.copyfile(src, game / name)
+        for name in ('packed', 'scripts'):
+            src = folder / 'resources' / name
+            if src.is_dir():
+                shutil.copytree(src, game / 'resources' / name)
+        (game / 'mods').mkdir()
+        (game / 'data').mkdir()
+        if b.steam_appid:
+            (game / 'steam_appid.txt').write_text(b.steam_appid, encoding='ascii')
+        rr.GameCopy(stage, b).check()
+        stage.rename(slot)
+    copy = rr.GameCopy(slot, b)
+    copy.check()
+    if rr.pids_of_exe(copy.exe):
+        raise ValueError('这个录制副本还在运行；请先正常关闭其窗口。')
+    copy.dll.parent.mkdir(exist_ok=True)
+    for dest in (copy.dll, copy.launcher):
+        shutil.copyfile(native / dest.name, dest)
+    rr.ensure_required_options(copy.profile_save_dir / 'options.ini', dict(b.required_options, EnableMods='1'))
+    copy.install_mod()
+    return copy
+
+def main(argv=None):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+    ap = argparse.ArgumentParser(description='Isaac Recorder — 离线单人录制')
+    ap.add_argument('source', nargs='?', help='拖入游戏目录或游戏 EXE')
+    ap.add_argument('--prepare-only', action='store_true')
+    ap.add_argument('--self-test', action='store_true')
+    ap.add_argument('--recover', type=Path)
+    a = ap.parse_args(argv)
+    if a.self_test:
+        import zstandard
+        import load_run
+        for f in ('companion/rr_mt.dll','companion/rr_launch.exe','mod/isaac_run_recorder/resources/gfx/irr_watch/pixel.anm2'):
+            if not (ROOT/f).is_file(): raise FileNotFoundError(f)
+        z = zstandard.ZstdCompressor().compress(b'recorder')
+        assert zstandard.ZstdDecompressor().decompress(z) == b'recorder'
+        print('OK: offline runtime, mod assets, companion, reader, compression')
+        return 0
+    if a.recover:
+        if not a.recover.resolve().is_relative_to((DATA/'sessions').resolve()):
+            raise ValueError('请选择本包 Recordings/sessions 内的会话目录。')
+        rr.private_tree(a.recover)
+        record=rr.read_json(a.recover/'recover.json', {}) or {}
+        profile=irr_build.get(record.get('build'))
+        expected=rr.GameCopy(DATA/profile.id,profile)
+        if (not record.get('use_dll') or Path(record.get('copy','')).resolve()!=expected.root
+                or Path(record.get('save_dir','')).resolve()!=expected.profile_save_dir):
+            raise ValueError('会话不属于此包的隔离副本，未恢复。')
+        rr.private_tree(expected.root)
+        return rr.main(['--recover',str(a.recover)])
+    folder = Path(a.source.strip('"')) if a.source else next((p for p in steam_games() if (p/'isaac-ng.exe').exists()), None)
+    if not folder:
+        folder = Path(input('把游戏文件夹拖入此窗口，按回车：').strip().strip('"'))
+    if folder.is_file():
+        folder = folder.parent
+    b = identify(folder)
+    print(f'{b.description}\n只录制离线单人游戏；使用独立空白存档，不导入原存档或其它 Mod。')
+    print('游戏仍使用自己的 Steam 客户端；完全断网请先切换 Steam 离线模式。')
+    if not a.prepare_only:
+        print('关闭游戏会自动归档到：', DATA/'sessions')
+        if input('回车开始，输入 q 取消：').strip().lower() == 'q': return 0
+    copy = prepare(folder, DATA, ROOT/'companion')
+    if a.prepare_only:
+        print('OK: isolated ' + b.id)
+        return 0
+    if b.launch_gate_env:
+        os.environ[b.launch_gate_env]='1'
+    name=datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    return rr.main(['--build',b.id,'--copy',str(copy.root),'--out-root',str(DATA/'sessions'),
+                    '--session',name,'--obs','full','--attempts','2'])
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'未能启动或完成录制：{exc}', file=sys.stderr)
+        sys.exit(1)
+

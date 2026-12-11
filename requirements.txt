@@ -1,0 +1,9 @@
+# 运行 / 测试必需
+zstandard>=0.22
+pytest>=8
+
+# 可选（按需安装）：
+# playwright>=1.40      只有 python -m run_viewer.bench 用（浏览器帧率基准；装好后 python -m playwright install chromium）
+# imageio-ffmpeg        replay_run.py 观战/导出视频模式找不到 PATH 里的 ffmpeg 时用
+# psutil                replay_run.py 观战模式记录游戏进程内存（缺了只少一项统计）
+# 另：python -m run_viewer.verify 需要 PATH 里有 node（不需要 playwright）

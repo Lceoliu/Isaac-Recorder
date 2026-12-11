@@ -1,0 +1,5 @@
+{
+  "data_root": "data",
+  "zig": "tools/zig/zig.exe",
+  "minhook": "third_party/minhook"
+}
