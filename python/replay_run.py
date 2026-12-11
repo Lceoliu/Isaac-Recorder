@@ -1523,6 +1523,8 @@ def run_watch(rec_path, name, out_root, copy_root=rr.DEFAULT_COPY, init_save=Non
         raise ValueError(mode)
     run = load_run.Run(rec_path)
     build = resolve_build(run, build)
+    if build is irr_build.J514:
+        raise ValueError('J514 仅支持正常速度引擎重放；请使用 Exact Replay.cmd，不支持观战控制或视频导出。')
     if run.header.get('continued'):
         raise ValueError('观战/导出暂不支持续局录制')
     issues = replayability(run)
