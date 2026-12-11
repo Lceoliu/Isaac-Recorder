@@ -651,7 +651,7 @@ class GameProcess:
             env.pop('IRR_PASSIVE_J514', None)
         env_keys = ['USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'IRR_DIR', 'IRR_PROC', 'IRR_SAVE_DIR', 'IRR_SAVE_FILES']
         # 测试用故障注入、观测模式只在调用方显式给出时生效（不从外层环境继承，免得回放进程也注入/换了观测模式）
-        for k in ('IRR_FAULT', 'IRR_OBS', 'IRR_FX_OMIT'):
+        for k in ('IRR_FAULT', 'IRR_OBS', 'IRR_FX_OMIT', 'IRR_J514_SEEDED_TRIAL'):
             env.pop(k, None)
         if use_dll:
             env.update(RR_MT_PROFILE=str(prof), RR_MT_LOG_DIR=str(self.log_dir), IRR_MT_DLL=str(copy.dll).replace('\\', '/'))

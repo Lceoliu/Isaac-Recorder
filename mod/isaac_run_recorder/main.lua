@@ -991,9 +991,11 @@ local ctx = {
 		return r
 	end,
 }
-if S.writable and not PASSIVE then
+-- Development-only two-process acceptance trial. The normal J514 player does not load the harness.
+local seeded_trial = PASSIVE and getenv("IRR_J514_SEEDED_TRIAL") == "1"
+if S.writable and (not PASSIVE or seeded_trial) then
 	local ctl = read_file(OUT .. "/irr_control.json")
-	if ctl then
+	if ctl and (not PASSIVE or ctl:match('^%s*{"purpose":"j514%-seeded%-acceptance"}%s*$')) then
 		local ok, h = pcall(function() return load_module("harness")(ctx, ctl) end)
 		if ok then H = h else fail("harness_load", h) end
 		if H and S.register_diag then S.register_diag() end
