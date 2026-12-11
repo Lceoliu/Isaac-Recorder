@@ -3,14 +3,14 @@ param(
     [ValidateSet("j746","j460","j514")][string]$Build = "j746",
     [string]$Copy,
     [string]$SessionName = '',
-    [string]$Recover = '',     # 收尾一个没收尾的会话目录（见上面第 7 条）
+    [string]$Recover = '',     # 收尾未完成的会话目录
     [string]$InitSaveFrom = '',
     [string]$OutRoot = '',
-    [ValidateSet('recycle', 'stage', 'keep')][string]$Raw = 'recycle',  # 校验通过后原始文件去向（见上面第 6 条）
+    [ValidateSet('recycle', 'stage', 'keep')][string]$Raw = 'recycle',  # 校验通过后原始文件的处理方式
     [int]$Attempts = 6,
     [double]$AutoSeconds = 0,  # >0：脚本自动按键进游戏、随机玩、按住 R 重开、关窗口（只用于测试）
-    [switch]$NoDll,            # 不注入 rr_mt.dll（第二阶段行为）
-    [ValidateSet('full', 'keyframe', 'fxkey')][string]$Obs = 'fxkey',  # 观测模式：fxkey = 装饰性特效只在关键帧写（默认，phase15；digest 不变，README §4.11）；full = 每帧完整；keyframe = 实体只在关键帧写
+    [switch]$NoDll,            # 不注入 rr_mt.dll
+    [ValidateSet('full', 'keyframe', 'fxkey')][string]$Obs = 'fxkey',  # 观测模式：fxkey（默认，装饰特效仅关键帧写）/ full / keyframe
     [switch]$AllowConsole,     # 允许调试控制台：不强制 EnableDebugConsole=0，控制台命令逐条记录（需要 DLL）
     [string]$Affinity = 'auto'  # 游戏进程 CPU 亲和：auto = 逻辑 CPU 0 一个核（默认，录下的局才可能精确回放）；0 = 不限制；0x… = 掩码
 )
