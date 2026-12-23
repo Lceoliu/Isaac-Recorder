@@ -17,7 +17,7 @@ if not os or not os.getenv or not io or not io.open then
     disabled("Open Start Recorder.cmd")
     return
 end
-local VERSION = "0.6.0-beta.3"  -- 0.5.3（phase20）：Repentance+ 写 ev con（控制台状态变化），回放在同一次迭代开/关真实控制台；J746 不变
+local VERSION = "0.6.0-beta.4"
 -- 0.5.2（phase17）：header.build、Repentance+ 构建检测与在线局惰性；J746 录制/回放行为不变
 local SCHEMA = "isaac-run-v1"
 local game = Game()
@@ -92,6 +92,7 @@ if PASSIVE then
         MT.state_fn = package.loadlib(dll, "RRMT_State")
         if getenv("IRR_J514_RESTORE") == "1" then
             MT.restore = package.loadlib(dll, "RRMT_J514RestoreCheckpoint")
+            MT.dll = dll
         end
     end
     MT.available = MT.snapshot ~= nil and MT.state_fn ~= nil and MT.state_fn() ~= nil
@@ -264,6 +265,7 @@ local function write_status()
 		',"mode":', ST.jstr(RP and "replay" or (H and "harness" or "record")),
 		',"in_game":', tostring(R ~= nil), ',"run":', ST.jstr(R and R.name), ',"n":', tostring(R and R.n or 0),
 		',"difficulty":', tostring(R and game.Difficulty or "null"),
+		',"start_rejected":', tostring(S.start_rejected == true),
 		',"gf":', tostring(game:GetFrameCount()), ',"paused":', tostring(game:IsPaused()),
 		',"runs":', tostring(S.runs), ',"ack":', tostring(H and H.ack or 0), ',"errors":', tostring(S.errors),
 		',"err":', ST.jstr(S.err), ',"dead":', tostring(R ~= nil and Isaac.GetPlayer(0):IsDead()),
@@ -373,6 +375,16 @@ local function open_run(continued, mt_header)
 	IN.n_next = 1
 	local hinfo = H and H.on_game_started(continued) or nil
 	local is_replay = hinfo and hinfo.replay and RP ~= nil
+	if PASSIVE and is_replay then
+		local t, seeds = RP.tbl, game:GetSeeds()
+		is_replay = t.continued == (continued == true) and t.seed == seeds:GetStartSeedString()
+			and t.difficulty == game.Difficulty and t.custom_run == seeds:IsCustomRun() and t.gf == game:GetFrameCount()
+			and t.players == game:GetNumPlayers() and t.character == Isaac.GetPlayer(0):GetPlayerType()
+			and mt_header and mt_header.checkpoints and mt_header.checkpoints.player_init ~= nil
+			and mt_header.checkpoints.game_started ~= nil
+		S.start_rejected = not is_replay
+		if S.start_rejected then fail("start", "recording and live start disagree; input withheld") end
+	end
 	R = {fh = fh, name = name, n = 0, renders = 0, errors = 0, spawns = {}, cost = new_cost(), perf = new_cost(),
 		perf_renders = 0, perf_t = Isaac.GetTime(), gf_last = game:GetFrameCount(), perf_ifc = Isaac.GetFrameCount(), hud = HUD,
 		replay = is_replay, seed = game:GetSeeds():GetStartSeedString(), force_kf = true, mouse = {}, mouse_r = 0,
@@ -801,16 +813,24 @@ local function checkpoint(phase)
     if not MT.available or not MT.snapshot then return nil end
     local replaying = H and RP and H.next_is_replay()
     if not replaying then return MT.snapshot() end
-    -- Replay only in our locally scripted, seeded solo game. No checkpoint
-    -- restoration in ordinary recording, menu runs, multiplayer or continues.
-    local checkpoints = RP.tbl.checkpoints
-    if not (MT.restore and checkpoints and checkpoints[phase] and game:GetNumPlayers() <= 1
-            and game:GetSeeds():IsCustomRun()) then return nil end
-    return MT.restore(checkpoints[phase])
+    local t, seeds = RP.tbl, game:GetSeeds()
+    if not (MT.restore and t.checkpoints and t.checkpoints[phase] and BUILD.solo()
+            and seeds:GetStartSeedString() == t.seed and game.Difficulty == t.difficulty) then return nil end
+    local restored = MT.restore(t.checkpoints[phase])
+    -- A fresh natural run was opened with its recorded seed. Reproduce the
+    -- natural flag before floor generation; a Continue already loaded its flag.
+    if restored and phase == "player_init" and not t.continued and not t.custom_run then
+        RP.fix_custom_run(MT)
+    end
+    return restored
 end
 mod:AddCallback(ModCallbacks.MC_POST_PLAYER_INIT, guarded("player_init", function()
     if PASSIVE then
-        if early_checkpoint == nil and game:GetFrameCount() == 0 then early_checkpoint = checkpoint("player_init") end
+        -- Continue initializes its players after the saved game clock has resumed.
+        -- Jacob & Esau call this twice; capture/restore the first callback only.
+        if early_checkpoint == nil and (game:GetFrameCount() == 0 or R == nil) then
+            early_checkpoint = checkpoint("player_init")
+        end
         return
     end
     if (BUILD.repplus and inert_now()) then return end
@@ -881,6 +901,7 @@ end
 
 mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, guarded("game_started", function(_, continued)
 	if BUILD.repplus and inert_now() then
+		early_checkpoint = nil
 		MT.pending = nil
 		MT.early_done = false
 		close_run("inert")
@@ -921,6 +942,7 @@ mod:AddCallback(ModCallbacks.MC_POST_GAME_END, guarded("game_end", function(_, o
 end))
 
 mod:AddCallback(ModCallbacks.MC_PRE_GAME_EXIT, guarded("game_exit", function(_, save)
+	early_checkpoint = nil
 	MT.early_done = false
 	ev("exit", "[" .. tostring(save == true) .. "]")
 	close_run(save and "exit_save" or "exit")
@@ -1042,7 +1064,10 @@ if S.writable and (not PASSIVE or seeded_trial or local_replay) then
 			if ok2 and rp then RP = rp; ctx.replay_obj = rp; if rp.set_api then rp.set_api(API, fail, line) end else fail("replay_load", rp) end
 		end
 		-- 观战模式 / 实录导出（replay_run.py --watch / --capture 放置 irr_watch.json）：只在回放时加载
-		local wcfg = RP and read_file(OUT .. "/irr_watch.json")
+		if PASSIVE and RP and RP.tbl.continued then
+			H.cfg.menu_run = {replay=true, frames=RP.tbl.frames}
+		end
+		local wcfg = not PASSIVE and RP and read_file(OUT .. "/irr_watch.json")
 		if wcfg then
 			ctx.dll = MT.dll
 			local okw, w = pcall(function() return load_module("watch")(ctx, wcfg) end)

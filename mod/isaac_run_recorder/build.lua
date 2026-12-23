@@ -65,10 +65,22 @@ function M.online_now()
 	return nil
 end
 
+-- A single Jacob & Esau selection creates two player entities. Do not
+-- mistake the same two characters on separate controllers for solo play.
+function M.solo()
+    local n = Game():GetNumPlayers()
+    if n < 2 then return true end
+    if n ~= 2 then return false end
+    local a, b = Isaac.GetPlayer(0), Isaac.GetPlayer(1)
+    if a.ControllerIndex ~= b.ControllerIndex then return false end
+    local x, y = a:GetPlayerType(), b:GetPlayerType()
+    return (x == PlayerType.PLAYER_JACOB and y == PlayerType.PLAYER_ESAU)
+        or (x == PlayerType.PLAYER_THEFORGOTTEN_B and y == PlayerType.PLAYER_THESOUL_B)
+end
+
 -- 是否必须保持惰性；第二个返回值是原因。J746（非 Repentance+）恒为 false。
 function M.inert()
-    -- J514: observe solo runs; checkpoint restoration is limited to dedicated seeded playback.
-    if M.passive then return Game():GetNumPlayers() > 1, "single-player recording only" end
+    if M.passive then return not M.solo(), "single-player recording only" end
 	if not M.repplus then return false, nil end
 	local on = M.online_now()
 	if on == 1 then return true, "online session" end

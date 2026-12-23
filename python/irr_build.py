@@ -87,7 +87,7 @@ J460 = BuildProfile(
     console_close_iters=14,
 )
 
-J514 = replace(J460, id='j514', description='Repentance+ 1.9.7.20.J514（离线录制 / 种子局引擎重放）',
+J514 = replace(J460, id='j514', description='Repentance+ 1.9.7.20.J514（离线录制 / 单人引擎重放）',
                pe_timestamp=1795651007, size_of_image=9781248, console_close_iters=None,
                launch_gate_env='IRR_ALLOW_J514_LAUNCH', test_safety_env={})
 BUILDS = {b.id: b for b in (J746, J460, J514)}

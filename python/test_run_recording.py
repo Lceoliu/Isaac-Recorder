@@ -364,6 +364,36 @@ def _mt_lines():
     return lines
 
 
+def test_j514_raw_intro_difference_cannot_mask_later_input_divergence(tmp_path):
+    rec, rep = tmp_path / 'rec.jsonl', tmp_path / 'rep.jsonl'
+    data = [json.loads(s) for s in _mt_lines()]
+    cp = '00000001' * 625
+    data[0].update(mode='record', obs='full', continued=True, gf=82, build={'mode':'checkpoint-j514-v1'},
+                   mt={'checkpoints':{'player_init':cp, 'game_started':cp}})
+    data[0]['meta'].update(difficulty=1, players=[{'type':19}, {'type':20}])
+    data[0]['meta']['seeds'].update(is_custom_run=False, start_seed=7)
+    data.append({'k':'end','n':3,'reason':'frames','frames':3})
+    data[2]['tk'] = [['i0',[[0,[[0,0,0]]]]], 'i1-180', 'u']
+    def save(p):
+        p.write_text(''.join(json.dumps(o, separators=(',', ':'))+'\n' for o in data), encoding='utf-8')
+    save(rec)
+    data[0]['mode'] = 'replay'
+    save(rep)
+    assert replay_run.compare(rec,rep)['exact']
+    data[2]['tk'][1] = 'i1-48'
+    save(rep)
+    c = replay_run.compare(rec,rep)
+    assert c['gameplay_exact'] and not c['exact'] and c['first_tick_mismatch']['frame'] == 1
+    data[3]['tk'] = [['u',[[1,[[1,1,1]]]]]]
+    save(rep)
+    c = replay_run.compare(rec,rep)
+    assert not c['gameplay_exact'] and c['first_gameplay_tick_mismatch']['frame'] == 2
+    data[3]['tk'] = ['u']
+    data[0]['continued'] = False
+    save(rep)
+    assert not replay_run.compare(rec,rep)['gameplay_exact']
+
+
 def test_partial_tail_dropped(tmp_path):
     """进程被强杀时 mod 的 256 KB 写缓冲可能停在行中间（c2-kill 实测）：最后一行没有换行且解析不了 -> 读取时丢掉并记在
     Run.partial_tail；帧数 = 完整帧行数，顺序重建不出错；会话校验报 last_line_partial、不报错误。"""

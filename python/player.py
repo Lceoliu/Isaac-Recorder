@@ -124,6 +124,10 @@ def replay_local(path):
     manifest = rr.read_json(snapshot/'manifest.json')
     if not manifest or manifest.get('late') is not False or not manifest.get('files'):
         raise ValueError('没有及时保存的开局快照，无法精确重算。')
+    if manifest.get('run') != run.header['run'] or rec['lua_name'] != run.header['run']:
+        raise ValueError('开局快照不属于这段录像。')
+    if run.header['continued'] and 'gamestate1.dat' not in manifest['files']:
+        raise ValueError('需要这次继续游戏时的槽 1 存档快照。')
     for name, entry in manifest['files'].items():
         digest = entry.get('sha256', '')
         if (name not in irr_build.J514.save_copy_files
@@ -135,8 +139,9 @@ def replay_local(path):
     os.environ['IRR_ALLOW_J514_LAUNCH'] = '1'
     name = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     print('正在独立副本中重算；请勿在游戏窗口操作。', flush=True)
+    save = {'continue_save': snapshot} if run.header['continued'] else {'init_save': snapshot}
     sess, info = rep.run_replay(path, name, area/'sessions', attempts=2, copy_root=copy.root,
-                                init_save=snapshot, mouse=False, disable_mods='none', build='j514')
+                                **save, mouse=False, disable_mods='none', build='j514')
     if info.get('error') or not info.get('replay_file'):
         raise RuntimeError(info.get('error') or '没有生成可比对的回放。')
     result = rep.compare(path, info['replay_file'])
@@ -144,11 +149,16 @@ def replay_local(path):
     rr.write_json(report, result)
     difficulties = {0:'普通', 1:'困难'}
     starts = result['start_meta']
-    print(f"{'精确一致' if result['exact'] else '未通过精确校验'}：{result['compared']} 帧；"
+    verdict = '精确一致' if result['exact'] else '未通过精确校验'
+    if not result['exact'] and result['gameplay_exact']:
+        verdict = '逐逻辑帧一致；开场空轮询次数不同，未通过原始输入严格校验'
+    print(f"{verdict}：{result['compared']} 帧；"
           f"难度 {difficulties.get(starts['record']['difficulty'],'未知')} → {difficulties.get(starts['replay']['difficulty'],'未知')}；"
           f"三层分歧帧数 {result['differing_frames']}；MT 分歧 {result['mt']['differing_frames']}。\n报告：{report}")
     if result['mouse']['first_divergent_frame'] is not None:
         print(f"鼠标观测首次不同：第 {result['mouse']['first_divergent_frame']} 帧（包括未开启鼠标射击时的光标位置）。")
+    if result['first_gameplay_tick_mismatch']:
+        print(f"操作输入首次不同：第 {result['first_gameplay_tick_mismatch']['frame']} 帧。")
     return 0 if result['exact'] else 2
 
 
@@ -160,10 +170,10 @@ def main(argv=None):
     ap.add_argument('--prepare-only', action='store_true')
     ap.add_argument('--self-test', action='store_true')
     ap.add_argument('--recover', type=Path)
-    ap.add_argument('--replay', nargs='?', const='', help='在独立 J514 副本中精确重算本地种子局')
+    ap.add_argument('--replay', nargs='?', const='', help='在独立 J514 副本中重算本地单人录像')
     a = ap.parse_args(argv)
     if a.replay is not None:
-        return replay_local(a.replay or input('拖入本包记录的 J514 种子局 .jsonl.zst，按回车：').strip().strip('"'))
+        return replay_local(a.replay or input('拖入本包记录的 J514 单人录像 .jsonl.zst，按回车：').strip().strip('"'))
     if a.self_test:
         import zstandard
         import load_run
@@ -194,7 +204,7 @@ def main(argv=None):
     print(f'{b.description}\n只录制离线单人游戏；使用独立空白存档，不导入原存档或其它 Mod。')
     print('游戏仍使用自己的 Steam 客户端；完全断网请先切换 Steam 离线模式。')
     if b is irr_build.J514:
-        print('需要引擎重放时，请选普通或困难难度，在选角时输入种子，从头开单人局；自然局和续局仍可逐帧查看。')
+        print('普通/困难单人：可随机开局、输入种子或继续槽 1 的存档。请用键盘，保留整个 Recordings 目录。')
     if not a.prepare_only:
         print('关闭游戏会自动归档到：', DATA/'sessions')
         if input('回车开始，输入 q 取消：').strip().lower() == 'q': return 0

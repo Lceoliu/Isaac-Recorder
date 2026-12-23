@@ -34,7 +34,9 @@ function M.load(path, data_only)
         end
         -- Fixed data schema. Never accept scripts, console commands or mod API calls.
         tbl={ticks=keys(data.ticks),spawns=data.spawns,extras=keys(data.extras),pauses=keys(data.pauses),
-             checkpoints=data.checkpoints,custom_run=true,cmds={}}
+             checkpoints=data.checkpoints,custom_run=data.custom_run,continued=data.continued,frames=data.frames,
+             difficulty=data.difficulty,gf=data.gf,seed=data.seed,players=data.players,character=data.character,cmds={},
+             mouse_init=data.mouse_init,mouse=keys(data.mouse)}
     else
         local chunk, err=loadfile(path)
         if not chunk then return nil, err end

@@ -464,10 +464,15 @@ def j514_eligibility(run):
     if not all(valid_j514_checkpoint(cps.get(k)) for k in ('player_init','game_started')):
         raise ValueError('缺少有效的 J514 开局 RNG 检查点。')
     meta=h['meta']
-    if h.get('continued') or record_custom_run(run) is not True:
-        raise ValueError('J514 引擎重放目前支持从头开始的种子局；自然局或续局请用离线查看。')
-    if len(meta.get('players', [])) != 1 or meta.get('difficulty') not in (0,1) or meta.get('challenge') not in (None,0) or meta.get('greed_mode'):
-        raise ValueError('J514 引擎重放仅支持普通或困难难度的离线单人种子局，不支持挑战和贪婪模式。')
+    players = meta.get('players', [])
+    types = [p.get('type') for p in players]
+    solo = len(types) == 1 and type(types[0]) is int and 0 <= types[0] <= 40
+    twins = (types in ([19, 20], [35, 40]) and players[0].get('controller_index') is not None
+             and players[0]['controller_index'] == players[1].get('controller_index'))
+    if not (solo or twins) or meta.get('difficulty') not in (0,1) or meta.get('challenge') not in (None,0) or meta.get('greed_mode'):
+        raise ValueError('J514 引擎重放仅支持普通或困难难度的离线单人（含双子），不支持联机、合作、挑战和贪婪模式。')
+    if type(meta.get('seeds', {}).get('is_custom_run')) is not bool or type(h.get('continued')) is not bool:
+        raise ValueError('录像缺少开局类型，不能精确重放。')
     if (meta.get('options') or {}).get('MouseControl') or console_commands(run) or api_records(run):
         raise ValueError('J514 不支持鼠标射击、控制台或第三方脚本录像。')
     if (h.get('mode') != 'record' or h.get('obs') != 'full' or not run.end or run.partial_tail or not run.frames
@@ -479,10 +484,21 @@ def j514_eligibility(run):
     return cps
 
 
+def replay_limit(run):
+    # Allow the engine to reach its own death callback, not just the last frame.
+    return run.last_n + (90 if (run.end or {}).get('reason') == 'death' else 0)
+
+
 def j514_replay_data(run,path,inject_pauses=True,align_engine_pauses=True):
     """JSON only: no Lua evaluation, console commands, mod API calls or user-provided actions."""
     cps=j514_eligibility(run)
-    data=dict(checkpoints={k:cps[k] for k in ('player_init','game_started')},ticks={},spawns={},extras={},pauses={})
+    meta = run.header['meta']
+    seed = meta['seeds']['start_seed_string']
+    continued = run.header['continued']
+    data=dict(checkpoints={k:cps[k] for k in ('player_init','game_started')},ticks={},spawns={},extras={},pauses={},
+              seed=seed, custom_run=meta['seeds']['is_custom_run'], continued=continued, frames=replay_limit(run),
+              difficulty=meta['difficulty'], gf=run.header['gf'], players=len(meta['players']), character=meta['players'][0]['type'])
+    data['mouse_init'], data['mouse'] = mouse_stream(run)
     changes=0; occurrences={}; last_gf=None
     for n,line in sorted(run.frame_line.items()):
         frame=json.loads(run.lines[line])
@@ -526,8 +542,8 @@ def j514_replay_data(run,path,inject_pauses=True,align_engine_pauses=True):
             if pl['unpause_rs']>=1:
                 data['pauses'].setdefault(pl['n'],[]).append(dict(engine=True,unpause_rs=pl['unpause_rs']))
     Path(path).with_suffix('.json').write_text(json.dumps(data,separators=(',',':'),allow_nan=False),encoding='utf-8')
-    return dict(start='seed '+run.header['meta']['seeds']['start_seed_string'],pre=start_character(run),frames=run.last_n,
-                difficulty=run.header['meta']['difficulty'],menu_pauses=plans if inject_pauses else [],tick_changes=changes,format='j514-input-json-v1')
+    return dict(start='menu:continue' if continued else 'seed '+seed,pre=start_character(run),frames=run.last_n,
+                difficulty=meta['difficulty'],menu_pauses=plans if inject_pauses else [],tick_changes=changes,format='j514-input-json-v2')
 
 
 def build_replay_table(run: load_run.Run, path_out, inject_pauses=True, align_engine_pauses=True, inject_extras=False,
@@ -840,6 +856,24 @@ def zero_frame_compatible(rec_frames, rep_frames, rep_end):
     return rec_frames == 0 and rep_frames <= 1 and rep_end == 'frames'
 
 
+def idle_intro_only(a, b):
+    """The menu and restart can wait different lengths before update #1.
+    Only an unbroken, neutral idle tail is eligible for this diagnostic.
+    Never change the raw tick stream or the strict exact verdict.
+    """
+    short, long = sorted((a, b), key=len)
+    if len(short) == len(long) or len(short) < 4 or short[-1][0] != 'u' or short[-1] != long[-1]:
+        return False
+    # Compare every common poll at its original index, including any keys
+    # pressed and released during the intro. No resampling or shifts.
+    if short[:-1] != long[:len(short)-1]:
+        return False
+    idle = short[-2][1]
+    if not idle or any(v not in (None, 0) for p in idle.values() for triple in p for v in triple):
+        return False
+    return all(long[i] == (f'i{i}', idle, []) for i in range(len(short)-2, len(long)-1))
+
+
 def compare(rec_path, rep_path):
     A, B = load_run.Run(rec_path), load_run.Run(rep_path)
     zero = zero_frame_compatible(A.frames, B.frames, (B.end or {}).get('reason'))
@@ -848,10 +882,15 @@ def compare(rec_path, rep_path):
                record_end=(A.end or {}).get('reason'), replay_end=(B.end or {}).get('reason'),
                replay_pins=(B.end or {}).get('replay'))
     # 开局元数据（角色、难度…）：回放开局选错角色/难度时第 1 帧就分歧，这里直接给出原因
+    j514 = irr_build.build_of_header(A.header) is irr_build.J514
     sa, sb = start_meta(A.header), start_meta(B.header)
+    if j514:
+        for start, h in ((sa, A.header), (sb, B.header)):
+            seeds = h['meta']['seeds']
+            start.update(continued=h.get('continued'), gf=h.get('gf'), seed=seeds.get('start_seed_string'),
+                         start_seed=seeds.get('start_seed'))
     res['start_meta'] = dict(record=sa, replay=sb)
     res['start_meta_match'] = sa == sb
-    j514 = irr_build.build_of_header(A.header) is irr_build.J514
     def inputs(frame):
         return [(t.kind, t.inputs, t.extra) for t in frame.ticks] if j514 else [(t.kind, t.inputs) for t in frame.ticks]
     res['zero_frame_record'] = A.frames == 0
@@ -862,8 +901,10 @@ def compare(rec_path, rep_path):
     fixed_first = {k: None for k in LAYERS}
     examples = {}
     tick_diff = None
+    gameplay_tick_diff = None
+    intro_idle = None
     death = dict(record=None, replay=None)
-    mouse_first, mouse_count = None, 0   # phase8-mouse：回放局自己读到的鼠标流与录制逐帧比较（诊断，不进 exact）
+    mouse_first, mouse_count = None, 0   # J514: live cursor differences also fail strict verification.
     degraded_skipped, misaligned = [], 0
     for _ in range(n):
         fa, fb = next(ia), next(ib)
@@ -901,12 +942,17 @@ def compare(rec_path, rep_path):
         for nm, fr in (('record', fa), ('replay', fb)):
             if death[nm] is None and fr.players and fr.players[0].get('dead'):
                 death[nm] = fr.n
-        if tick_diff is None and inputs(fa) != inputs(fb):
+        if gameplay_tick_diff is None and inputs(fa) != inputs(fb):
             # 菜单暂停帧的 tick 列表可有上千项：只留前后各 6 个与总数
             def kinds(fr):
                 ks = [t.kind for t in fr.ticks]
                 return ks if len(ks) <= 14 else ks[:6] + [f'...({len(ks) - 12})...'] + ks[-6:]
-            tick_diff = dict(frame=fa.n, record=kinds(fa), replay=kinds(fb), n_record=len(fa.ticks), n_replay=len(fb.ticks))
+            diff = dict(frame=fa.n, record=kinds(fa), replay=kinds(fb), n_record=len(fa.ticks), n_replay=len(fb.ticks))
+            tick_diff = tick_diff or diff
+            if j514 and fa.n == fb.n == 1 and fa.gf == fb.gf and idle_intro_only(inputs(fa), inputs(fb)):
+                intro_idle = dict(record=len(fa.ticks)-3, replay=len(fb.ticks)-3)
+            else:
+                gameplay_tick_diff = diff
     res['first_divergent_frame'] = firsts
     res['differing_frames'] = counts
     res['mt'] = dict(first_divergent_frame=mt_first, differing_frames=mt_count, frames_without_mt=mt_missing,
@@ -943,11 +989,14 @@ def compare(rec_path, rep_path):
                     and res['end_compatible'] and res['mt']['reseeds_match'] is True and res['start_meta_match']
                     and misaligned == 0 and not A.input_missing_frames and not A.frame_gaps)
     if j514:
-        res['exact'] = bool(res['exact'] and n > 0 and tick_diff is None and not degraded_skipped and
+        res['intro_idle_polls'] = intro_idle
+        res['first_gameplay_tick_mismatch'] = gameplay_tick_diff
+        res['gameplay_exact'] = bool(res['exact'] and n > 0 and gameplay_tick_diff is None and not degraded_skipped and
                             not B.frame_gaps and not B.input_missing_frames and not mouse_count and A.end and B.end and
                             not A.partial_tail and not B.partial_tail and A.header.get('obs') == B.header.get('obs') == 'full' and
                             A.header.get('mode') == 'record' and B.header.get('mode') == 'replay' and
                             (A.header.get('build') or {}).get('mode') == 'checkpoint-j514-v1')
+        res['exact'] = res['gameplay_exact'] and tick_diff is None
     res['exact_note'] = (f'录制有 {len(degraded_skipped)} 个退化帧：这些帧没有 digest，只比了 MT 与 tick'
                          if degraded_skipped and res['exact'] else None)
     res['pause_report'] = pause_report(A, B, firsts, mt_first)
@@ -1141,6 +1190,8 @@ def start_replay_run(g, table, limit_frames, timeout=30):
     cid = g.command(**cmd)
     g.wait_ack(cid, timeout)
     st = g.wait(lambda st: int(st.get('runs') or 0) >= target, timeout)
+    if st.get('start_rejected'):
+        raise ValueError('游戏实际角色、种子、难度或开局检查点与录像不符，未播放输入。')
     return replay_run_name(st.get('proc') or s0.get('proc'), target), st
 
 
@@ -1180,14 +1231,21 @@ def run_replay(rec_path, name, out_root, attempts=6, timeout_s=None, use_dll=Tru
     build = resolve_build(run, build)
     if build is irr_build.J514 and (not use_dll or turbo or inject_extras):
         raise ValueError('J514 回放仅使用配套组件和正常速度。')
-    if build is irr_build.J514 and run.header['meta']['difficulty'] == 1 and not init_save:
-        raise ValueError('J514 困难种子局需要录制时的开局存档快照。')
     issues = replayability(run, continue_save)
     continued = bool(run.header.get('continued'))
     if continued:
         init_from, exclude = continue_save, ()
     else:
         init_from, exclude = init_save, ('gamestate1.dat',)
+    if build is irr_build.J514:
+        if not init_from:
+            raise ValueError('J514 需要本局对应的开局存档快照。')
+        files = rr.snapshot_files(init_from)
+        if continued and 'gamestate1.dat' not in files:
+            raise ValueError('续局缺少存档槽 1 的 gamestate1.dat，未开始回放。')
+        # Do not inherit a different run from an earlier playback.
+        exclude = tuple(name for name in build.save_copy_files if name not in files or
+                        (not continued and name.startswith('gamestate')))
     # phase13 P2：快照是不是"这一局开局时"的存档（0.5.0 的快照看 manifest；旧会话按开局信号推断）
     snap_status = rr.snapshot_status(init_from) if init_from else None
     if snap_status and snap_status.get('late'):
@@ -1217,9 +1275,9 @@ def run_replay(rec_path, name, out_root, attempts=6, timeout_s=None, use_dll=Tru
         restore_disabled_mods(sess.copy, placed, sess.dir / 'disabled-mods')
         raise
     # 录制以死亡结束时多给 90 帧，让回放局自己走到 MC_POST_GAME_END（比较"是否同帧死亡"）
-    limit_frames = run.last_n + (90 if (run.end or {}).get('reason') == 'death' else 0)
+    limit_frames = replay_limit(run)
     ctl = {'purpose':'j514-local-replay'} if build is irr_build.J514 else dict(purpose='replay', source=str(rec_path))
-    if continued:
+    if continued and build is not irr_build.J514:
         # 续局：本进程第一个开出的局（菜单 Enter 续上的局）就是回放局
         ctl['menu_run'] = dict(replay=True, frames=limit_frames)
     rr.write_control(sess.irr_dir, ctl)
@@ -1241,6 +1299,8 @@ def run_replay(rec_path, name, out_root, attempts=6, timeout_s=None, use_dll=Tru
         for k in range(attempts):
             g, s = sess.launch_and_enter(attempts=attempts)
             if continued:
+                if s.get('start_rejected'):
+                    raise ValueError('实际续局与录像不符，请检查存档槽和本段快照。未播放输入。')
                 rep_run = s.get('run')
                 break
             try:

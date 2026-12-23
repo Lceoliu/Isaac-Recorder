@@ -1051,11 +1051,17 @@ extern "C" __declspec(dllexport) int RRMT_SetCustomRun(void* L) {
     return 3;
   };
   if (!touserdata) return fail("no lua_touserdata");
-  if (!gProf || !gProf->seeds.enabled) return fail("no Seeds layout in build profile");
+  // Only the isolated J514 replay can restore a recorded natural start, once
+  // between its two checkpoints. Never touch progress or the recording process.
+  static bool restoredNatural = false;
+  const bool natural = gJ514Checkpoint && gJ514Replay && gJ514Restores == 1 && !restoredNatural;
+  if (!natural && (!gProf || !gProf->seeds.enabled)) return fail("no Seeds layout in build profile");
   if (onlineState() == 1) return fail("refused: online session");
-  const std::uint32_t offCustom = gProf->seeds_layout.custom_off, offStart = gProf->seeds_layout.start_off;
+  const auto layout = natural ? rr_profile::SeedsLayout{0, 4} : gProf->seeds_layout;
+  const auto offCustom = layout.custom_off, offStart = layout.start_off;
   const auto seed = static_cast<std::uint32_t>(gLua.checkinteger(L, 2));
   const auto value = static_cast<std::uint8_t>(gLua.checkinteger(L, 3) != 0 ? 1 : 0);
+  if (natural && (!seed || value)) return fail("not a natural start");
   auto* ud = static_cast<std::uint8_t*>(touserdata(L, 1));
   if (!ud || !readable(ud, 8)) return fail("userdata not readable");
   for (int off = 0; off <= 4; off += 4) {
@@ -1063,8 +1069,9 @@ extern "C" __declspec(dllexport) int RRMT_SetCustomRun(void* L) {
     if (!readable(p, 8)) continue;
     const std::uint32_t s = *reinterpret_cast<std::uint32_t*>(p + offStart);
     const std::uint8_t old = p[offCustom];
-    if (s != seed || old > 1) continue;
+    if (s != seed || old > 1 || (natural && old != 1)) continue;
     p[offCustom] = value;
+    if (natural) restoredNatural = true;
     logf("RRMT_SetCustomRun: Seeds*=%p (userdata+%d) start_seed=%u custom %u -> %u", static_cast<void*>(p), off, s, old, value);
     gLua.pushinteger(L, 1);
     gLua.pushinteger(L, old);
@@ -1265,6 +1272,17 @@ bool mouseInstallCursorFn() {
   return true;
 }
 
+// Retail J514 polls the client cursor even for keyboard runs. Supply only
+// this isolated replay window's game thread with recorded client coordinates.
+// Never reposition the Windows pointer or synthesize clicks.
+static BOOL(WINAPI* realCursor)(LPPOINT) = nullptr;
+static DWORD replayThread = 0;
+static BOOL WINAPI replayCursor(LPPOINT point) {
+  if (GetCurrentThreadId() != replayThread) return realCursor(point);
+  *point = {static_cast<LONG>(gMouseX), static_cast<LONG>(gMouseY)};
+  return ClientToScreen(gMouseHwnd, point);
+}
+
 // Lua: ok = RRMT_SetMouse(x, y, buttons, mode)
 //   x, y    = 录制 ms 流的"屏幕坐标"（= Input.GetMousePosition(false) = GLFW virtualCursorPos），写进 +0x48/+0x50（double）
 //   buttons = 左 1 右 2 中 4（GLFW mouseButtons[0..2] = 1/0）
@@ -1273,6 +1291,22 @@ bool mouseInstallCursorFn() {
 //             2：同 1，并把闲置计数清 0（光标隐藏）——回放开局设初始位置用
 // 不可用（RR_MT_MOUSE!=1、身份门不过、窗口还没建）时不返回值。
 extern "C" __declspec(dllexport) int RRMT_SetMouse(void* L) {
+  if (gJ514Replay && gJ514Restores == 2 && loadLua()) {
+    const auto x = gLua.checknumber(L, 1), y = gLua.checknumber(L, 2);
+    if (!(x >= -32768 && x <= 32767 && y >= -32768 && y <= 32767) || gLua.checkinteger(L, 3)) return 0;
+    gMouseX = x;
+    gMouseY = y;
+    if (!replayThread) {
+      EnumWindows(&mouseFindWindow, reinterpret_cast<LPARAM>(&gMouseHwnd));
+      if (!gMouseHwnd || GetWindowThreadProcessId(gMouseHwnd, nullptr) != GetCurrentThreadId()) return 0;
+      if (MH_CreateHookApi(L"user32", "GetCursorPos", reinterpret_cast<void*>(&replayCursor),
+                           reinterpret_cast<void**>(&realCursor)) != MH_OK) return 0;
+      if (MH_EnableHook(reinterpret_cast<void*>(&GetCursorPos)) != MH_OK) return 0;
+      replayThread = GetCurrentThreadId();
+    }
+    gLua.pushinteger(L, 1);
+    return 1;
+  }
   if (!loadLua() || !mouseCheck()) return 0;
   std::uint8_t* win = glfwWindow();
   if (!win) return 0;
@@ -1311,6 +1345,11 @@ extern "C" __declspec(dllexport) int RRMT_SetMouse(void* L) {
 
 // Lua: x, y, buttons, idle, last_x, last_y, dropped, sets = RRMT_GetMouse()   （诊断/单元测试；不可用时不返回值）
 extern "C" __declspec(dllexport) int RRMT_GetMouse(void* L) {
+  if (gJ514Replay && gJ514Restores == 2 && loadLua()) {
+    gLua.pushnumber(L, gMouseX);
+    gLua.pushnumber(L, gMouseY);
+    return 2;
+  }
   if (!loadLua() || !mouseCheck()) return 0;
   std::uint8_t* win = glfwWindow();
   if (!win) return 0;
